@@ -1,0 +1,36 @@
+# Project Overview
+
+> **Purpose:** What CIAI is, why it exists, current status, and how to frame it narratively.
+> **Audience:** New contributors, AI agents starting cold, anyone orienting to the project.
+> **Read when:** First read for any task; when writing anything narrative or portfolio-facing.
+> **Depends on:** —
+> **Depended on by:** All other documents (sets shared context).
+
+## Table of Contents
+- [What This Project Is](#what-this-project-is)
+- [Why This Project Exists](#why-this-project-exists-the-causal-chain)
+- [Framing This Project](#framing-this-project)
+
+---
+
+## What This Project Is
+
+**Name:** China Industrial Activity Index (CIAI)
+**One-line:** A daily alternative economic indicator derived from Sentinel-5P satellite NO₂ emissions over 4 Chinese industrial clusters, validated against China PMI releases.
+**Purpose:** Quantitative research portfolio piece demonstrating alternative data sourcing, geospatial signal processing, and economic nowcasting.
+**Runtime:** Google Colab (primary). Python 3.11+. All data from free public APIs.
+**Status:** Pre-implementation. Architecture finalized. No feature code written.
+
+## Why This Project Exists (the causal chain)
+
+Quant/macro hiring committees want proof of access to non-standard data. The most defensible version of that for a self-funded project is free government satellite data — the barrier is technical skill, not money. Satellite data leads financial data by construction (daily overpasses vs. monthly statistics bureau releases). China is the optimal target: official statistics are questioned by economists (creating demand for an alternative measure), industrial NO₂ signatures are large (strong signal-to-noise), and COVID-19 Hubei lockdowns (Feb–Mar 2020) provide a clean out-of-sample validation event visible from space. Among instruments, Sentinel-5P/TROPOMI is the only free, daily, combustion-specific option. Among gases, NO₂ has the cleanest retrieval and strongest peer-reviewed economic proxy literature.
+
+## Framing This Project
+
+This section is pointers only — the substance lives in the referenced documents; nothing here is restated.
+
+- **The core narrative is the causal chain above.** It's the answer to "why does this project exist" in an interview setting.
+- **Every externally-standardized number is a credibility asset, not a limitation** — see [architecture_decisions.md](architecture_decisions.md) ADR-08 (the TROPOMI QA threshold is ESA's number, not ours, and the doc says so explicitly).
+- **The directional-accuracy bar and its statistical framing are deliberately narrative-aware, not just statistically sufficient** — see [architecture_decisions.md](architecture_decisions.md) ADR-12 ("58% with p<0.01 against a coin-flip and a persistence baseline" vs. a bare "55%").
+- **The project prefers a documented honest null result over a cherry-picked significant one** — see [architecture_decisions.md](architecture_decisions.md) ADR-13's stopping rule. This is itself part of the story: rigor over a flattering number.
+- **Intended use is explicitly scoped** — see [machine_learning.md](machine_learning.md)'s MODEL_CARD template, "Intended use" field: portfolio demonstration, not live trading.

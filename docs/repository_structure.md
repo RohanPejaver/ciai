@@ -1,0 +1,74 @@
+# Repository Structure
+
+> **Purpose:** Physical file and directory layout — where things live, and where new code/config/tests belong.
+> **Audience:** Anyone adding a new file to the repo.
+> **Read when:** Before creating any new file.
+> **Depends on:** [architecture.md](architecture.md) (for the logical grouping rationale behind this layout)
+> **Depended on by:** [module_specifications.md](module_specifications.md), [configuration.md](configuration.md), [testing_strategy.md](testing_strategy.md)
+
+## Table of Contents
+- [Directory Tree](#directory-tree)
+- [Decision Rule for New Code](#decision-rule-for-new-code)
+
+---
+
+## Directory Tree
+
+Rule: **logic lives in `src/`, notebooks only call `src/`.**
+
+```
+src/
+  auth.py             ← Copernicus OAuth2, GEE, CDS authentication
+  acquisition.py      ← Sentinel-5P CDSE query + download + idempotent resume
+  raster.py           ← NetCDF4 parsing, ROI clipping, QA masking
+  signal.py           ← Baseline, anomaly scoring, CIAI composite construction
+  correction.py       ← ERA5 wind correction (consumes signal.py's anomaly output — see architecture.md)
+  calendar_utils.py   ← Chinese holiday calendar, Lunar New Year masking
+  model.py            ← XGBoost training, SHAP values, baseline comparison (TFT is phase 3b, non-blocking)
+  validation.py       ← PMI ingestion, cross-correlation, lead-lag stats
+  viz.py               ← All Plotly chart factory functions
+
+config/
+  roi_definitions.yaml    ← 4 ROI bounding boxes (THE ONLY PLACE coordinates live) — see configuration.md
+  model_params.yaml       ← All hyperparameters and thresholds (no magic numbers in code — see coding_standards.md) — full key inventory in configuration.md
+
+notebooks/
+  00_setup_and_auth.ipynb
+  01_data_acquisition.ipynb
+  02_signal_engineering.ipynb
+  03_ml_forecasting.ipynb
+  04_validation.ipynb
+  05_dashboard.ipynb
+
+data/                 ← GITIGNORED. Never commit.
+  raw/                ← Downloaded .nc files (immutable after write)
+  processed/          ← .parquet outputs from each pipeline stage
+    no2_daily.parquet      ← Phase 1 output (per ROI-date)
+    anomaly_daily.parquet  ← Phase 2 output, per-ROI
+    ciai_daily.parquet     ← Phase 2 output, composite
+  external/           ← PMI CSVs, holiday calendars
+
+outputs/              ← GITIGNORED. Generated figures and model artifacts.
+  figures/
+  models/
+
+tests/                ← One test file per src/ module.
+  test_auth.py
+  test_acquisition.py
+  test_raster.py
+  test_signal.py
+  test_correction.py
+  test_calendar_utils.py
+  test_model.py
+  test_validation.py
+  test_viz.py
+```
+
+Exact schemas for the three `data/processed/` parquet files are in [data_pipeline.md](data_pipeline.md). Full `model_params.yaml` key inventory and the `roi`/date data contracts are in [configuration.md](configuration.md). Exact function signatures for every `src/` file are in [module_specifications.md](module_specifications.md).
+
+## Decision Rule for New Code
+
+- Business logic → `src/<relevant_module>.py`
+- New constant or threshold → `config/` (unless it qualifies for the magic-number exemption — see [coding_standards.md](coding_standards.md))
+- Visualization → `src/viz.py`
+- Any notebook cell exceeding ~20 lines of logic → move to `src/`, import it

@@ -1,0 +1,60 @@
+# Data Pipeline
+
+> **Purpose:** Narrative walkthrough of Phase 1 (acquisition) and Phase 2 (signal engineering) — how the modules connect, what each parquet artifact's schema is, and the full risk/mitigation register for the pipeline.
+> **Audience:** Implementers of Phase 1–2, AI agents debugging a pipeline issue.
+> **Read when:** Working on `acquisition.py`, `raster.py`, `signal.py`, `correction.py`, or `calendar_utils.py`; diagnosing a pipeline failure.
+> **Depends on:** [architecture.md](architecture.md), [module_specifications.md](module_specifications.md), [architecture_decisions.md](architecture_decisions.md), [configuration.md](configuration.md)
+> **Depended on by:** [implementation_roadmap.md](implementation_roadmap.md), [machine_learning.md](machine_learning.md), [validation.md](validation.md) (for shared risk rows)
+
+## Table of Contents
+- [Phase 1 — Data Acquisition](#phase-1--data-acquisition)
+- [Phase 2 — Signal Engineering](#phase-2--signal-engineering)
+- [Known Failure Modes](#known-failure-modes)
+
+---
+
+## Phase 1 — Data Acquisition
+
+`acquisition.py` queries CDSE for Sentinel-5P OFFL L2 NO2 scenes per ROI/date range, downloads them idempotently with exponential backoff, into `data/raw/` (immutable once written — see [coding_standards.md](coding_standards.md) Data rules). `raster.py` then opens each `.nc` file, applies the QA mask (`TROPOMI_OFFL_QA_THRESHOLD = 0.75` — [architecture_decisions.md](architecture_decisions.md) ADR-08), clips to each ROI's bounding box, and extracts a per-ROI-per-date mean.
+
+Where multiple scenes intersect the same ROI on the same UTC day, they're combined by pixel-count-weighted mean, not overwrite or naive concatenation — see `build_no2_daily` in [module_specifications.md](module_specifications.md).
+
+**Output: `data/processed/no2_daily.parquet`**
+Schema: `date` (UTC Timestamp), `roi_id` (str), `no2_mean` (float64, mol/m²), `no2_pixel_count` (int64), `qa_pass_rate` (float64), `gap` (bool). `(date, roi_id)` uniqueness is enforced before saving. Written atomically ([architecture_decisions.md](architecture_decisions.md) ADR-11).
+
+Exact function signatures: [module_specifications.md](module_specifications.md) `src/acquisition.py` and `src/raster.py`. Phase 1 completion criteria: [implementation_roadmap.md](implementation_roadmap.md).
+
+## Phase 2 — Signal Engineering
+
+This is the GATE phase — see [implementation_roadmap.md](implementation_roadmap.md) for why Phase 3 cannot start until every Phase 2 item passes.
+
+`signal.compute_baseline` computes a same-ISO-week, 3-year-trailing-lookback median per ROI ([architecture_decisions.md](architecture_decisions.md) ADR-10). `signal.compute_anomaly` turns that into `anomaly_score` (and flags `low_confidence_baseline` where fewer than 3 prior years were available). `correction.apply_wind_correction` then regresses that anomaly — not raw NO₂ — on ERA5 wind speed, producing `wind_corrected_anomaly` (ADR-04). `calendar_utils.get_holiday_mask` produces `holiday_flag`, merged in alongside. Finally `signal.build_ciai_score` aggregates across ROIs meeting the coverage threshold into the daily composite (ADR-09).
+
+The real data dependency order — `compute_anomaly` → `apply_wind_correction` → `build_ciai_score` — crosses the `signal.py`/`correction.py` file boundary; see [architecture.md](architecture.md)'s Module Call Order section if this isn't obvious from the file listing.
+
+**Output: `data/processed/anomaly_daily.parquet`** (per-ROI)
+Schema: `date, roi_id, anomaly_score, wind_corrected_anomaly, holiday_flag, qa_pass_rate, low_confidence_baseline`. `(date, roi_id)` uniqueness enforced.
+
+**Output: `data/processed/ciai_daily.parquet`** (composite)
+Schema: `date, ciai_score, roi_count, low_coverage`.
+
+Both written atomically ([architecture_decisions.md](architecture_decisions.md) ADR-11). Exact function signatures: [module_specifications.md](module_specifications.md) `src/signal.py`, `src/correction.py`, `src/calendar_utils.py`. Phase 2 completion criteria, including the COVID/LNY visual checks and the wind-correction pass-rate gate: [implementation_roadmap.md](implementation_roadmap.md).
+
+## Known Failure Modes
+
+| Risk | Mitigation |
+|---|---|
+| Colab session reset | Save .parquet to Google Drive after every major step, using atomic writes (ADR-11) so a mid-write crash never leaves a corrupt canonical file |
+| CDSE rate limit (free tier) | Exponential backoff in acquisition.py, paced from `cdse_rate_limit_per_hour` in config (currently 100/hr — an external, mutable fact, kept in config rather than hardcoded since CDSE can change tier limits independently of this codebase); bulk download takes ~20h wall time across sessions |
+| Large .nc files OOM in Colab | Clip to ROI bounding box before loading full array — never load full scene |
+| Mixed projections | All geometries in WGS84 (EPSG:4326) — validate on open_nc() |
+| LNY date drift | lunardate library only — never hardcoded dates |
+| Wind dispersion false signal | ERA5 correction applied to the anomaly (not raw NO2) before composite scoring — ADR-04 |
+| Boundary layer height variation | Documented limitation in MODEL_CARD.md — not corrected |
+| Seasonal conflation in baseline | Same-ISO-week, 3-year-lookback baseline (ADR-10), not a naive rolling window |
+| Thin COVID-period baseline | Documented limitation in MODEL_CARD.md — 2020 baseline uses only 1 prior year, not 3 (ADR-10) |
+| PMI correlation too weak | Minimum viable result is p < 0.05 at any lag (ADR-13). One re-check pass of wind correction/baseline is allowed; beyond that, ship the honest null result — do not keep iterating chasing significance. See [validation.md](validation.md) |
+| PMI multiple comparisons | 7 lags tested, only the best reported — disclosed explicitly in MODEL_CARD.md via n_lags_tested (ADR-13), not silently presented as a single test. See [validation.md](validation.md) |
+| ROI coverage threshold excludes too many days | Report actual low_coverage=True fraction once real data exists (ADR-09) — a check, not an assumption |
+
+All ADR references above resolve in [architecture_decisions.md](architecture_decisions.md).

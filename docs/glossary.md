@@ -1,0 +1,47 @@
+# Glossary
+
+> **Purpose:** Fast term → authoritative-source lookup. Pure index — every entry is a pointer, not a restated definition.
+> **Audience:** AI agents (or humans) needing a quick definition without a full read of the owning document.
+> **Read when:** An unfamiliar term appears in a task.
+> **Depends on:** All other documents (this is a derived index with no original content of its own — it must be checked for staleness whenever a source document's terminology changes)
+> **Depended on by:** All other documents, as a lookup aid (not a structural dependency)
+
+## Table of Contents
+A–C · D–L · M–P · Q–Z (alphabetical, no separate sections — table below)
+
+---
+
+| Term | Defined in |
+|---|---|
+| `anomaly_score` | [module_specifications.md](module_specifications.md) `signal.compute_anomaly`; algorithm in [architecture_decisions.md](architecture_decisions.md) ADR-10 |
+| Atomic write | [architecture_decisions.md](architecture_decisions.md) ADR-11 |
+| Baseline (same-ISO-week) | [architecture_decisions.md](architecture_decisions.md) ADR-10 |
+| Binomial significance test | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.compute_binomial_significance` |
+| Bonferroni correction | [architecture_decisions.md](architecture_decisions.md) ADR-13 |
+| Boundary layer height | [architecture_decisions.md](architecture_decisions.md) ADR-04 |
+| CDS (Climate Data Store) | [module_specifications.md](module_specifications.md) `src/auth.py`, `src/correction.py` |
+| CDSE (Copernicus Data Space Ecosystem) | [module_specifications.md](module_specifications.md) `src/acquisition.py`; rate limit in [data_pipeline.md](data_pipeline.md) |
+| CIAI score | [module_specifications.md](module_specifications.md) `signal.build_ciai_score`; weighting rule in [architecture_decisions.md](architecture_decisions.md) ADR-09 |
+| Directional accuracy | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.evaluate_directional_accuracy` |
+| ERA5 | [architecture_decisions.md](architecture_decisions.md) ADR-04 |
+| Gap flag (`gap`) | [data_pipeline.md](data_pipeline.md) Phase 1; interpolation rule in [architecture_decisions.md](architecture_decisions.md) ADR-08 |
+| GEE (Google Earth Engine) | [module_specifications.md](module_specifications.md) `src/auth.py` |
+| Golden Week | [architecture_decisions.md](architecture_decisions.md) ADR-05 |
+| Idempotent (download) | [module_specifications.md](module_specifications.md) `acquisition.download_scene` |
+| ISO week | [architecture_decisions.md](architecture_decisions.md) ADR-10 |
+| Lead-lag | [validation.md](validation.md) |
+| LNY (Lunar New Year) | [architecture_decisions.md](architecture_decisions.md) ADR-05 |
+| `low_confidence_baseline` | [architecture_decisions.md](architecture_decisions.md) ADR-10; schema in [data_pipeline.md](data_pipeline.md) |
+| `low_coverage` | [architecture_decisions.md](architecture_decisions.md) ADR-09 |
+| May Day | [architecture_decisions.md](architecture_decisions.md) ADR-05 |
+| MODEL_CARD.md | [machine_learning.md](machine_learning.md) |
+| OFFL (Offline product) | [architecture_decisions.md](architecture_decisions.md) ADR-08 |
+| Persistence baseline | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.compute_persistence_baseline` |
+| PMI (NBS / Caixin) | [module_specifications.md](module_specifications.md) `validation.load_pmi`; usage in [validation.md](validation.md) |
+| `qa_pass_rate` | [data_pipeline.md](data_pipeline.md) Phase 1; thresholds in [architecture_decisions.md](architecture_decisions.md) ADR-08/09 |
+| Random baseline | [architecture_decisions.md](architecture_decisions.md) ADR-12 |
+| ROI (Region of Interest) | [configuration.md](configuration.md) |
+| SHAP | [module_specifications.md](module_specifications.md) `model.compute_shap`; rationale in [architecture_decisions.md](architecture_decisions.md) ADR-06 |
+| TFT (Temporal Fusion Transformer) | [architecture_decisions.md](architecture_decisions.md) ADR-06 |
+| TROPOMI | [project_overview.md](project_overview.md); QA threshold in [architecture_decisions.md](architecture_decisions.md) ADR-08 |
+| `wind_corrected_anomaly` | [module_specifications.md](module_specifications.md) `correction.apply_wind_correction`; rationale in [architecture_decisions.md](architecture_decisions.md) ADR-04 |

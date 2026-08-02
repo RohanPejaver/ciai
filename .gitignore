@@ -1,0 +1,8 @@
+.DS_Store
+.env
+data/
+outputs/
+*.nc
+__pycache__/
+*.pyc
+.ipynb_checkpoints/

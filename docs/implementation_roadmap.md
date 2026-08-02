@@ -1,0 +1,73 @@
+# Implementation Roadmap
+
+> **Purpose:** Phase 0–5 Definition of Done checklists — what "done" means for each phase.
+> **Audience:** Project tracker, AI agent checking whether a phase can be closed.
+> **Read when:** Checking phase-completion status; deciding what to work on next.
+> **Depends on:** [data_pipeline.md](data_pipeline.md), [machine_learning.md](machine_learning.md), [validation.md](validation.md), [architecture_decisions.md](architecture_decisions.md) (gate rationale pointers)
+> **Depended on by:** — (top of the dependency chain for tracking)
+
+## Table of Contents
+- [Phase 0 — Setup](#phase-0--setup)
+- [Phase 1 — Data Acquisition](#phase-1--data-acquisition)
+- [Phase 2 — Signal Engineering](#phase-2--signal-engineering--gate)
+- [Phase 3 — ML Forecasting](#phase-3--ml-forecasting)
+- [Phase 4 — Validation](#phase-4--validation)
+- [Phase 5 — Dashboard](#phase-5--dashboard)
+
+A phase is done when **all** items are checked. Rationale for each gate's specific threshold lives in [architecture_decisions.md](architecture_decisions.md) — the ADR number is given inline; it is not re-explained here.
+
+---
+
+## Phase 0 — Setup
+- [ ] All libraries install without error in a fresh Colab session
+- [ ] CDSE bearer token returned successfully
+- [ ] GEE initialized with project ID
+- [ ] CDS API key validated
+- [ ] `00_setup_and_auth.ipynb` runs top-to-bottom after credential entry only
+
+## Phase 1 — Data Acquisition
+- [ ] `data/processed/no2_daily.parquet` exists with schema: `date, roi_id, no2_mean, no2_pixel_count, qa_pass_rate, gap` (see [data_pipeline.md](data_pipeline.md))
+- [ ] `(date, roi_id)` uniqueness enforced — same-day multi-scene overlaps resolved via pixel-count-weighted mean, not overwrite or duplication
+- [ ] Data covers 2019-01-01 to present for all 4 ROIs
+- [ ] QA filter (`qa_value >= TROPOMI_OFFL_QA_THRESHOLD`, 0.75 — ADR-08) applied and pass rate logged per scene
+- [ ] No silent NaN rows — gaps flagged explicitly
+- [ ] Re-running notebook skips already-downloaded files
+- [ ] Parquet write is atomic (ADR-11)
+- [ ] `01_data_acquisition.ipynb` runs top-to-bottom reproducibly
+
+## Phase 2 — Signal Engineering ← GATE
+Do not proceed to Phase 3 until all items pass.
+
+- [ ] `data/processed/anomaly_daily.parquet` exists with schema: `date, roi_id, anomaly_score, wind_corrected_anomaly, holiday_flag, qa_pass_rate, low_confidence_baseline`
+- [ ] `data/processed/ciai_daily.parquet` exists with schema: `date, ciai_score, roi_count, low_coverage`
+- [ ] `(date, roi_id)` uniqueness enforced on `anomaly_daily.parquet`
+- [ ] COVID drop (Feb–Mar 2020) visible in CIAI time series — visually dramatic, not subtle. Note: this period's baseline is built on a 1-year lookback, not the full 3 (ADR-10) — a known, documented limitation, not a gate failure, but must be stated in MODEL_CARD.md
+- [ ] LNY drop visible in every year of the series
+- [ ] Wind correction reduces residual variance in at least `min_wind_correction_pass_fraction` (0.75, i.e. 3 of 4) ROIs
+- [ ] Actual `low_coverage=True` fraction across the series reported (ADR-09)
+- [ ] Both parquet writes verified atomic (ADR-11)
+- [ ] `02_signal_engineering.ipynb` runs top-to-bottom reproducibly
+
+## Phase 3 — ML Forecasting
+- [ ] XGBoost trained and serialized: `outputs/models/xgb_t7.pkl`, `xgb_t14.pkl`
+- [ ] SHAP summary plot saved: `outputs/figures/shap_summary.png`
+- [ ] Directional accuracy ≥ `min_directional_accuracy` (0.58) on 2023–2024+ held-out test set for both horizons, AND strictly exceeds both `RANDOM_BASELINE_ACCURACY` (0.5) and the persistence baseline (ADR-12)
+- [ ] One-sided binomial test of model accuracy against H₀=0.5 achieves p < `binomial_significance_threshold` (0.01), computed against the actual test-set N — not an assumed/hardcoded sample size
+- [ ] `outputs/models/MODEL_CARD.md` written (see template in [machine_learning.md](machine_learning.md)), with the three-way baseline comparison table filled in
+- [ ] `03_ml_forecasting.ipynb` runs top-to-bottom reproducibly
+
+## Phase 4 — Validation
+- [ ] `data/external/china_pmi.csv` exists with NBS and Caixin series
+- [ ] Pearson r computed at lags -3 to +3 months (7 lags) with p-values
+- [ ] Lead-lag plot saved: `outputs/figures/lead_lag.png`
+- [ ] At least one lag achieves p < `pmi_significance_threshold` (0.05); `pmi_preferred_significance` (0.01) preferred and also serves as the multiple-comparison-aware bar (ADR-13)
+- [ ] MODEL_CARD.md discloses `n_lags_tested` and that the reported lag is the best of that many tested
+- [ ] If p ≥ 0.05 after one re-check pass of wind correction and baseline window, the honest null result is documented — do not continue iterating past that one pass (ADR-13 stopping rule)
+- [ ] `04_validation.ipynb` runs top-to-bottom reproducibly
+
+## Phase 5 — Dashboard
+- [ ] Interactive Plotly map showing CIAI by ROI
+- [ ] Time series: CIAI vs PMI dual-axis, COVID and LNY annotated
+- [ ] SHAP summary chart embedded
+- [ ] `outputs/figures/dashboard.html` is a single self-contained file (no external dependencies)
+- [ ] `05_dashboard.ipynb` runs top-to-bottom reproducibly
