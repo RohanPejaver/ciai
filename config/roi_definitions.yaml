@@ -1,0 +1,41 @@
+# The 4 regions of interest — see ADR-03 for why 4 and not 12.
+#
+# THE ONLY PLACE ROI COORDINATES LIVE. Bounding boxes are WGS84 (EPSG:4326),
+# decimal degrees, matching the table in docs/configuration.md exactly.
+#
+# Read only by src/config.py (ADR-14). Adding an ROI here is a row addition
+# downstream, not a schema change — the pipeline keeps data in long format
+# (one row per roi_id per date) specifically to preserve that property.
+
+rois:
+  - id: BTH
+    name: Beijing-Tianjin-Hebei
+    min_lon: 114.0
+    min_lat: 38.5
+    max_lon: 118.0
+    max_lat: 41.0
+    primary_sector: Steel, cement, coal power
+
+  - id: YRD
+    name: Yangtze River Delta
+    min_lon: 119.5
+    min_lat: 29.5
+    max_lon: 122.5
+    max_lat: 32.5
+    primary_sector: Manufacturing, auto, electronics
+
+  - id: PRD
+    name: Pearl River Delta
+    min_lon: 112.5
+    min_lat: 22.0
+    max_lon: 115.0
+    max_lat: 23.5
+    primary_sector: Electronics, export manufacturing
+
+  - id: SX
+    name: Shanxi-Inner Mongolia
+    min_lon: 110.0
+    min_lat: 37.0
+    max_lon: 114.0
+    max_lat: 40.5
+    primary_sector: Coal mining, coal power

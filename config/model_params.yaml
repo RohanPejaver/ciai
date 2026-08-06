@@ -1,0 +1,31 @@
+# All tunable thresholds and hyperparameters for CIAI.
+#
+# This file is the single source of truth for every project judgment call.
+# The key inventory is mirrored in docs/configuration.md and the rationale for
+# each value lives in the referenced ADR in docs/architecture_decisions.md.
+#
+# Read only by src/config.py (ADR-14). Adding a key here requires adding the
+# matching field to ModelParams; an unknown key is a hard load error.
+#
+# Two values are deliberately NOT here, per the magic-number exemption in
+# docs/coding_standards.md: TROPOMI_OFFL_QA_THRESHOLD (0.75, ESA's published
+# standard, in raster.py) and RANDOM_BASELINE_ACCURACY (0.5, mathematically
+# derived, in model.py).
+
+roi_qa_pass_rate_threshold: 0.6      # ADR-09 — ROI-day inclusion in composite
+min_rois_for_coverage: 2             # ADR-09 — low_coverage flag
+max_gap_interpolation_days: 3        # ADR-08
+baseline_lookback_years: 3           # ADR-10
+lny_window_days: 8                   # ADR-05
+golden_week_window_days: 4           # ADR-05
+may_day_window_days: 3               # ADR-05
+min_wind_correction_pass_fraction: 0.75   # implementation_roadmap.md Phase 2 gate
+test_start_date: "2023-01-01"        # ADR-12 context
+lag_days: [7, 14, 28]                # model.py build_features
+rolling_mean_days: [7, 28]           # model.py build_features
+min_directional_accuracy: 0.58       # ADR-12
+binomial_significance_threshold: 0.01  # ADR-12
+pmi_max_lag_months: 3                # validation.py
+pmi_significance_threshold: 0.05     # ADR-13
+pmi_preferred_significance: 0.01     # ADR-13
+cdse_rate_limit_per_hour: 100        # acquisition.py backoff pacing — external fact, may change

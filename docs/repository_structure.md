@@ -18,6 +18,7 @@ Rule: **logic lives in `src/`, notebooks only call `src/`.**
 
 ```
 src/
+  config.py           ← The only reader of config/*.yaml; validates into frozen dataclasses (ADR-14)
   auth.py             ← Copernicus OAuth2, GEE, CDS authentication
   acquisition.py      ← Sentinel-5P CDSE query + download + idempotent resume
   raster.py           ← NetCDF4 parsing, ROI clipping, QA masking
@@ -53,6 +54,8 @@ outputs/              ← GITIGNORED. Generated figures and model artifacts.
   models/
 
 tests/                ← One test file per src/ module.
+  conftest.py         ← Shared fixtures (tmp-path config files)
+  test_config.py
   test_auth.py
   test_acquisition.py
   test_raster.py

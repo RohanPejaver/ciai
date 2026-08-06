@@ -7,6 +7,7 @@
 > **Depended on by:** [data_pipeline.md](data_pipeline.md), [machine_learning.md](machine_learning.md), [validation.md](validation.md), [testing_strategy.md](testing_strategy.md)
 
 ## Table of Contents
+- [src/config.py](#srcconfigpy)
 - [src/auth.py](#srcauthpy)
 - [src/acquisition.py](#srcacquisitionpy)
 - [src/raster.py](#srcrasterpy)
@@ -18,6 +19,52 @@
 - [src/viz.py](#srcvizpy)
 
 ---
+
+## `src/config.py`
+
+The single reader of `config/*.yaml` — see [architecture_decisions.md](architecture_decisions.md) ADR-14. No other module opens a YAML file.
+
+```python
+class ConfigError(ValueError):
+    """Raised for any malformed, missing, or out-of-range config value."""
+
+@dataclass(frozen=True)
+class ROI:
+    """One region of interest. Fields mirror the roi data contract in
+    configuration.md exactly. Validated on construction: min_lon < max_lon,
+    min_lat < max_lat, longitudes within +/-180, latitudes within +/-90."""
+    id: str
+    name: str
+    min_lon: float
+    min_lat: float
+    max_lon: float
+    max_lat: float
+    primary_sector: str
+
+    def as_dict(self) -> dict:
+        """Return the roi: dict data contract from configuration.md verbatim.
+        This is what gets passed to every src/ function typed roi: dict."""
+
+@dataclass(frozen=True)
+class ModelParams:
+    """Every key in config/model_params.yaml, one field each. Field names
+    and the YAML key set must match exactly — unknown or missing keys are
+    a ConfigError (ADR-14). List-valued keys are stored as tuples."""
+
+def load_model_params(path: Path | None = None) -> ModelParams:
+    """Load and validate config/model_params.yaml. path defaults to the
+    repo-root-relative canonical location, resolved from __file__ rather
+    than cwd (ADR-07: Colab's cwd is not the repo root).
+    Raises ConfigError on a missing key, an unknown key, a wrong type, or
+    an out-of-range value. Never applies a default for a missing key."""
+
+def load_rois(path: Path | None = None) -> dict[str, ROI]:
+    """Load and validate config/roi_definitions.yaml.
+    Returns a mapping of roi_id -> ROI, which is the rois: dict argument
+    taken by raster.build_no2_daily. Callers needing a single roi: dict
+    pass rois[roi_id].as_dict().
+    Raises ConfigError on duplicate ids or invalid geometry."""
+```
 
 ## `src/auth.py`
 ```python

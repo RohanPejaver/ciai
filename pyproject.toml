@@ -1,0 +1,39 @@
+[project]
+name = "ciai"
+version = "0.1.0"
+description = "China Industrial Activity Index — a daily NO2-derived economic indicator"
+requires-python = ">=3.11"
+dependencies = [
+    "cdsapi",
+    "earthengine-api",
+    "lunardate",
+    "netCDF4",
+    "numpy",
+    "pandas",
+    "plotly",
+    "pyarrow",
+    "python-dotenv",
+    "pyyaml",
+    "requests",
+    "scikit-learn",
+    "scipy",
+    "shap",
+    "xarray",
+    "xgboost",
+]
+
+[project.optional-dependencies]
+dev = ["black", "mypy", "pytest", "responses"]
+
+[tool.black]
+line-length = 88
+
+[tool.pytest.ini_options]
+# Tests import `src.*` directly; the package is not pip-installed.
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.11"
+disallow_untyped_defs = true
+warn_unused_ignores = true
