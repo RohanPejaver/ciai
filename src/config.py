@@ -119,6 +119,7 @@ class ModelParams:
     golden_week_window_days: int
     may_day_window_days: int
     min_wind_correction_pass_fraction: float
+    min_wind_correction_observations: int
     test_start_date: str
     lag_days: tuple[int, ...]
     rolling_mean_days: tuple[int, ...]
@@ -128,6 +129,7 @@ class ModelParams:
     pmi_significance_threshold: float
     pmi_preferred_significance: float
     cdse_rate_limit_per_hour: int
+    acquisition_start_date: str
 
 
 # Validation rules, keyed by ModelParams field name. Every field must appear in
@@ -153,10 +155,11 @@ _POSITIVE_INT_KEYS = frozenset(
         "may_day_window_days",
         "pmi_max_lag_months",
         "cdse_rate_limit_per_hour",
+        "min_wind_correction_observations",
     }
 )
 _POSITIVE_INT_LIST_KEYS = frozenset({"lag_days", "rolling_mean_days"})
-_DATE_KEYS = frozenset({"test_start_date"})
+_DATE_KEYS = frozenset({"test_start_date", "acquisition_start_date"})
 
 
 def load_model_params(path: Path | None = None) -> ModelParams:

@@ -1,0 +1,762 @@
+"""Tests for src/acquisition.py. No network calls and no real .nc data: the
+CDSE catalogue and download endpoints are stubbed, and time.sleep is
+neutralised so backoff paths run instantly.
+
+The stub shapes mirror what the live service actually returns, confirmed
+2026-08-07 and recorded in ADR-16: OData entries with top-level Id/Name/
+ContentDate, and @odata.nextLink pagination. scripts/verify_live_cdse.py
+re-checks that these stubs still describe reality.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+import requests
+
+from src import acquisition
+from src.acquisition import (
+    TokenExpiredError,
+    bulk_download,
+    download_scene,
+    query_scenes,
+    scene_path,
+)
+
+ROI = {
+    "id": "BTH",
+    "name": "Beijing-Tianjin-Hebei",
+    "min_lon": 114.0,
+    "min_lat": 38.5,
+    "max_lon": 118.0,
+    "max_lat": 41.0,
+    "primary_sector": "Steel, cement, coal power",
+}
+
+RATE_LIMIT = 100
+OFFL_NAME = "S5P_OFFL_L2__NO2____20190101T041200_0001.nc"
+RPRO_NAME = "S5P_RPRO_L2__NO2____20190101T041200_0003.nc"
+NRTI_NAME = "S5P_NRTI_L2__NO2____20190101T041200_0002.nc"
+
+
+def _entry(
+    product_id: str, name: str, start: str = "2019-01-01T04:12:00.000000Z"
+) -> dict:
+    """One OData product entry, shaped as the live catalogue returns it."""
+    return {"Id": product_id, "Name": name, "ContentDate": {"Start": start}}
+
+
+def _page(entries: list[dict], next_link: str | None = None) -> dict:
+    """One OData response page."""
+    payload: dict[str, Any] = {"value": entries}
+    if next_link is not None:
+        payload["@odata.nextLink"] = next_link
+    return payload
+
+
+def _scene(product_id: str = "abc", name: str = OFFL_NAME) -> dict:
+    return {
+        "id": product_id,
+        "name": name,
+        "date": "2019-01-01",
+        "download_url": f"https://example.invalid/{product_id}",
+    }
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record backoff/pacing delays instead of actually waiting them out."""
+    delays: list[float] = []
+    monkeypatch.setattr(acquisition.time, "sleep", delays.append)
+    return delays
+
+
+class _QueryResponse:
+    """Minimal stand-in for a catalogue search response."""
+
+    def __init__(self, status_code: int = 200, payload: Any = None) -> None:
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self) -> Any:
+        if self._payload is None:
+            raise ValueError("no JSON body")
+        return self._payload
+
+
+class _DownloadResponse:
+    """Minimal stand-in for a streamed product response."""
+
+    def __init__(
+        self,
+        status_code: int = 200,
+        body: bytes = b"netcdf-bytes",
+        headers: dict[str, str] | None = None,
+        declare_length: bool = True,
+    ) -> None:
+        self.status_code = status_code
+        self._body = body
+        self.headers = dict(headers or {})
+        if declare_length and "Content-Length" not in self.headers:
+            self.headers["Content-Length"] = str(len(body))
+
+    def __enter__(self) -> "_DownloadResponse":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+    def iter_content(self, chunk_size: int) -> Iterator[bytes]:
+        for offset in range(0, len(self._body), chunk_size):
+            yield self._body[offset : offset + chunk_size]
+
+
+def _stub_get(monkeypatch: pytest.MonkeyPatch, *responses: Any) -> list[dict]:
+    """Serve the given responses in order, recording each call's kwargs.
+
+    The final response repeats once the sequence is exhausted, so a test only
+    has to spell out the responses it cares about.
+    """
+    calls: list[dict] = []
+    queue = list(responses)
+
+    def _get(url: str, **kwargs: Any) -> Any:
+        calls.append({"url": url, **kwargs})
+        response = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(acquisition.requests, "get", _get)
+    return calls
+
+
+# --- query_scenes ------------------------------------------------------------
+
+
+def test_query_returns_scenes_in_the_contract_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_get(monkeypatch, _QueryResponse(payload=_page([_entry("p1", OFFL_NAME)])))
+
+    scenes = query_scenes(ROI, "2019-01-01", "2019-01-31", "tok")
+
+    assert scenes == [
+        {
+            "id": "p1",
+            "name": OFFL_NAME,
+            "date": "2019-01-01",
+            "download_url": acquisition.CDSE_DOWNLOAD_URL_TEMPLATE.format(id="p1"),
+        }
+    ]
+
+
+def test_query_targets_the_odata_catalogue(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The resto/OpenSearch endpoint returns 404 for every spelling (ADR-16).
+    calls = _stub_get(monkeypatch, _QueryResponse(payload=_page([])))
+
+    query_scenes(ROI, "2019-01-01", "2019-01-31", "tok")
+
+    assert calls[0]["url"] == acquisition.CDSE_CATALOGUE_URL
+    assert "odata" in acquisition.CDSE_CATALOGUE_URL
+    assert "resto" not in acquisition.CDSE_CATALOGUE_URL
+    assert calls[0]["headers"]["Authorization"] == "Bearer tok"
+
+
+def test_query_sends_the_bounding_polygon_and_inclusive_date_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _stub_get(monkeypatch, _QueryResponse(payload=_page([])))
+
+    query_scenes(ROI, "2019-01-01", "2019-01-31", "tok")
+
+    filter_expression = calls[0]["params"]["$filter"]
+    assert "SRID=4326" in filter_expression
+    assert f"contains(Name,'{acquisition.S5P_NO2_PRODUCT_TYPE}')" in filter_expression
+    assert "ContentDate/Start gt 2019-01-01T00:00:00.000Z" in filter_expression
+    # date_end is inclusive, so the window must run to the end of that day.
+    assert "ContentDate/Start lt 2019-01-31T23:59:59.999Z" in filter_expression
+
+
+def test_bounding_polygon_is_a_closed_ring_of_the_roi_box() -> None:
+    filter_expression = acquisition.build_product_filter(
+        ROI, "2019-01-01", "2019-01-02"
+    )
+    assert (
+        "POLYGON((114.0 38.5,118.0 38.5,118.0 41.0,114.0 41.0,114.0 38.5))"
+        in filter_expression
+    )
+
+
+def test_query_filter_does_not_constrain_processing_mode() -> None:
+    # Mode filtering is client-side precisely so it cannot fail open (ADR-16).
+    filter_expression = acquisition.build_product_filter(
+        ROI, "2019-01-01", "2019-01-02"
+    )
+    for mode in (*acquisition.ACCEPTED_PROCESSING_MODES, "NRTI"):
+        assert mode not in filter_expression
+
+
+def test_query_excludes_nrti_but_keeps_offl_and_rpro(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # RPRO is the only stream before ~2022-07 and covers the COVID window;
+    # excluding it would empty 2019 through mid-2022 (ADR-16). NRTI is the
+    # low-latency tier and would degrade the baseline (ADR-15).
+    _stub_get(
+        monkeypatch,
+        _QueryResponse(
+            payload=_page(
+                [
+                    _entry("p1", NRTI_NAME),
+                    _entry("p2", OFFL_NAME),
+                    _entry("p3", RPRO_NAME),
+                ]
+            )
+        ),
+    )
+
+    scenes = query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+    assert sorted(s["id"] for s in scenes) == ["p2", "p3"]
+
+
+def test_query_excludes_an_unparseable_processing_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_get(
+        monkeypatch, _QueryResponse(payload=_page([_entry("p1", "not-a-product-name")]))
+    )
+    assert query_scenes(ROI, "2019-01-01", "2019-01-02", "tok") == []
+
+
+def test_query_follows_the_odata_next_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    next_url = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?skip=1000"
+    calls = _stub_get(
+        monkeypatch,
+        _QueryResponse(payload=_page([_entry("p1", OFFL_NAME)], next_link=next_url)),
+        _QueryResponse(payload=_page([_entry("p2", RPRO_NAME)])),
+    )
+
+    scenes = query_scenes(ROI, "2019-01-01", "2019-12-31", "tok")
+
+    assert [call["url"] for call in calls] == [acquisition.CDSE_CATALOGUE_URL, next_url]
+    # nextLink is fully formed; re-sending params would double the query.
+    assert calls[1]["params"] is None
+    assert len(scenes) == 2
+
+
+def test_query_stops_when_no_next_link_is_returned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _stub_get(
+        monkeypatch, _QueryResponse(payload=_page([_entry("p1", OFFL_NAME)]))
+    )
+
+    query_scenes(ROI, "2019-01-01", "2019-12-31", "tok")
+
+    assert len(calls) == 1
+
+
+def test_query_deduplicates_products_repeated_across_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    duplicated = _page([_entry("p1", OFFL_NAME), _entry("p1", OFFL_NAME)])
+    _stub_get(monkeypatch, _QueryResponse(payload=duplicated))
+
+    assert len(query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")) == 1
+
+
+def test_query_sorts_by_date_then_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_get(
+        monkeypatch,
+        _QueryResponse(
+            payload=_page(
+                [
+                    _entry("p2", OFFL_NAME, "2019-03-05T04:00:00.000000Z"),
+                    _entry("p1", OFFL_NAME, "2019-01-09T04:00:00.000000Z"),
+                ]
+            )
+        ),
+    )
+
+    scenes = query_scenes(ROI, "2019-01-01", "2019-12-31", "tok")
+    assert [s["date"] for s in scenes] == ["2019-01-09", "2019-03-05"]
+
+
+def test_query_returns_empty_list_when_nothing_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_get(monkeypatch, _QueryResponse(payload=_page([])))
+    assert query_scenes(ROI, "2019-01-01", "2019-01-02", "tok") == []
+
+
+@pytest.mark.parametrize(
+    "date_start, date_end",
+    [
+        ("2019-13-01", "2019-12-31"),
+        ("2019-01-01", "not-a-date"),
+        ("01-01-2019", "2019-12-31"),
+    ],
+)
+def test_query_rejects_malformed_dates(
+    monkeypatch: pytest.MonkeyPatch, date_start: str, date_end: str
+) -> None:
+    _stub_get(monkeypatch, _QueryResponse(payload=_page([])))
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        query_scenes(ROI, date_start, date_end, "tok")
+
+
+def test_query_rejects_an_inverted_date_range(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_get(monkeypatch, _QueryResponse(payload=_page([])))
+    with pytest.raises(ValueError, match="must not precede"):
+        query_scenes(ROI, "2019-12-31", "2019-01-01", "tok")
+
+
+def test_query_reports_a_rejected_token_as_token_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_get(monkeypatch, _QueryResponse(status_code=401))
+    with pytest.raises(TokenExpiredError, match="Re-authenticate"):
+        query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+
+
+def test_query_wraps_a_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_get(monkeypatch, requests.ConnectionError("dns failure"))
+    with pytest.raises(RuntimeError, match="catalogue query failed"):
+        query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+
+
+def test_query_rejects_a_response_without_a_value_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_get(monkeypatch, _QueryResponse(payload={"unexpected": "shape"}))
+    with pytest.raises(RuntimeError, match="contract may have changed"):
+        query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+
+
+def test_query_rejects_the_old_resto_response_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # If CDSE ever answers with the retired GeoJSON envelope, fail loudly rather
+    # than silently reporting zero scenes (ADR-16).
+    _stub_get(
+        monkeypatch,
+        _QueryResponse(
+            payload={"features": [{"id": "p1", "properties": {"title": OFFL_NAME}}]}
+        ),
+    )
+    with pytest.raises(RuntimeError, match="contract may have changed"):
+        query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"Name": OFFL_NAME, "ContentDate": {"Start": "2019-01-01T00:00:00.000000Z"}},
+        {"Id": "p1", "ContentDate": {"Start": "2019-01-01T00:00:00.000000Z"}},
+        {"Id": "p1", "Name": OFFL_NAME},
+        {"Id": "p1", "Name": OFFL_NAME, "ContentDate": {}},
+        {"Id": "p1", "Name": OFFL_NAME, "ContentDate": {"Start": "nonsense-x"}},
+        {"Id": "p1", "Name": OFFL_NAME, "ContentDate": "2019-01-01"},
+    ],
+)
+def test_query_fails_loudly_on_an_unusable_entry(
+    monkeypatch: pytest.MonkeyPatch, entry: dict
+) -> None:
+    # Silently dropping a product would leave an unexplained hole in the series.
+    _stub_get(monkeypatch, _QueryResponse(payload=_page([entry])))
+    with pytest.raises(RuntimeError):
+        query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+
+
+# --- download_scene ----------------------------------------------------------
+
+
+def test_download_url_targets_the_download_host_directly() -> None:
+    # Requesting $value on the catalogue host 301-redirects cross-host, and HTTP
+    # clients drop the Authorization header on that hop. The resulting 401 is
+    # indistinguishable from token expiry, which ADR-15 makes fatal — so every
+    # scene in a bulk run would die on its first attempt (ADR-16).
+    url = acquisition.CDSE_DOWNLOAD_URL_TEMPLATE.format(id="p1")
+    assert url.startswith("https://download.dataspace.copernicus.eu/")
+    assert "catalogue.dataspace.copernicus.eu" not in url
+
+
+def test_download_writes_the_file_and_returns_its_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse(body=b"netcdf"))
+
+    path = download_scene(
+        _scene(), tmp_path / "raw", "tok", rate_limit_per_hour=RATE_LIMIT
+    )
+
+    assert path == tmp_path / "raw" / OFFL_NAME
+    assert path.read_bytes() == b"netcdf"
+
+
+def test_download_leaves_no_part_file_behind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_download_is_idempotent_and_makes_no_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    existing = tmp_path / OFFL_NAME
+    existing.write_bytes(b"already here")
+    calls = _stub_get(monkeypatch, _DownloadResponse())
+
+    path = download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert path.read_bytes() == b"already here"
+    assert calls == []
+
+
+def test_download_replaces_an_empty_file_from_a_dead_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / OFFL_NAME).write_bytes(b"")
+    _stub_get(monkeypatch, _DownloadResponse(body=b"netcdf"))
+
+    path = download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+    assert path.read_bytes() == b"netcdf"
+
+
+def test_download_retries_a_rate_limit_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float]
+) -> None:
+    _stub_get(
+        monkeypatch,
+        _DownloadResponse(status_code=429),
+        _DownloadResponse(body=b"netcdf"),
+    )
+
+    path = download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert path.read_bytes() == b"netcdf"
+    assert len(no_sleep) == 1
+
+
+def test_download_honours_retry_after(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float]
+) -> None:
+    _stub_get(
+        monkeypatch,
+        _DownloadResponse(status_code=503, headers={"Retry-After": "42"}),
+        _DownloadResponse(),
+    )
+
+    download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+    assert no_sleep == [42.0]
+
+
+def test_download_backoff_grows_and_is_capped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float]
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse(status_code=503))
+
+    with pytest.raises(RuntimeError, match="Giving up"):
+        download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert no_sleep == sorted(no_sleep)
+    assert max(no_sleep) <= acquisition._MAX_BACKOFF_SECONDS
+    assert len(no_sleep) == acquisition._MAX_DOWNLOAD_ATTEMPTS - 1
+
+
+def test_download_retries_a_transport_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(
+        monkeypatch, requests.ConnectionError("reset by peer"), _DownloadResponse()
+    )
+    assert download_scene(
+        _scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT
+    ).exists()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_download_raises_token_expiry_without_retrying(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float], status: int
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse(status_code=status))
+
+    with pytest.raises(TokenExpiredError, match="Re-authenticate"):
+        download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert no_sleep == []
+
+
+def test_download_does_not_retry_a_permanent_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float]
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse(status_code=404))
+
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert no_sleep == []
+
+
+def test_download_rejects_a_truncated_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Promoting a short file would poison the resume check permanently (ADR-15).
+    _stub_get(
+        monkeypatch,
+        _DownloadResponse(body=b"short", headers={"Content-Length": "9999"}),
+    )
+
+    with pytest.raises(RuntimeError, match="Giving up"):
+        download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert not (tmp_path / OFFL_NAME).exists()
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_download_accepts_a_chunked_body_without_content_length(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse(body=b"netcdf", declare_length=False))
+    path = download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+    assert path.read_bytes() == b"netcdf"
+
+
+def test_download_rejects_an_empty_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse(body=b"", declare_length=False))
+    with pytest.raises(RuntimeError, match="Giving up"):
+        download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+
+def test_download_creates_the_destination_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    dest = tmp_path / "data" / "raw"
+    assert (
+        download_scene(_scene(), dest, "tok", rate_limit_per_hour=RATE_LIMIT).parent
+        == dest
+    )
+
+
+@pytest.mark.parametrize("missing", list(acquisition._SCENE_KEYS))
+def test_download_rejects_an_incomplete_scene(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing: str
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    scene = _scene()
+    del scene[missing]
+    with pytest.raises(ValueError, match=missing):
+        download_scene(scene, tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+
+@pytest.mark.parametrize("rate_limit", [0, -1, True, 2.5])
+def test_download_rejects_an_invalid_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rate_limit: Any
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    with pytest.raises(ValueError, match="rate_limit_per_hour"):
+        download_scene(_scene(), tmp_path, "tok", rate_limit_per_hour=rate_limit)
+
+
+def test_scene_path_appends_the_extension_when_absent(tmp_path: Path) -> None:
+    scene = _scene(name="S5P_OFFL_L2__NO2____20190101T041200_0001")
+    assert scene_path(scene, tmp_path).name.endswith(".nc")
+
+
+# --- bulk_download -----------------------------------------------------------
+
+
+def test_bulk_returns_every_saved_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    scenes = [_scene("p1", "S5P_OFFL_a.nc"), _scene("p2", "S5P_OFFL_b.nc")]
+
+    saved = bulk_download(scenes, tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert [p.name for p in saved] == ["S5P_OFFL_a.nc", "S5P_OFFL_b.nc"]
+
+
+def test_bulk_paces_between_downloads_but_not_after_the_last(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float]
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    scenes = [_scene(f"p{i}", f"S5P_OFFL_{i}.nc") for i in range(3)]
+
+    bulk_download(scenes, tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert no_sleep == [3600 / RATE_LIMIT] * 2
+
+
+def test_bulk_does_not_pace_for_already_present_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, no_sleep: list[float]
+) -> None:
+    scenes = [_scene(f"p{i}", f"S5P_OFFL_{i}.nc") for i in range(3)]
+    for scene in scenes:
+        scene_path(scene, tmp_path).write_bytes(b"cached")
+    _stub_get(monkeypatch, _DownloadResponse())
+
+    saved = bulk_download(scenes, tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert len(saved) == 3
+    assert no_sleep == []
+
+
+def test_bulk_skips_a_failed_scene_and_continues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # One unavailable product must not end a ~20h run (ADR-15).
+    _stub_get(monkeypatch, _DownloadResponse(status_code=404), _DownloadResponse())
+    scenes = [_scene("p1", "S5P_OFFL_a.nc"), _scene("p2", "S5P_OFFL_b.nc")]
+
+    saved = bulk_download(scenes, tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert [p.name for p in saved] == ["S5P_OFFL_b.nc"]
+
+
+def test_bulk_skips_a_malformed_scene_and_continues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    saved = bulk_download(
+        [{"id": "p1"}, _scene("p2", "S5P_OFFL_b.nc")],
+        tmp_path,
+        "tok",
+        rate_limit_per_hour=RATE_LIMIT,
+    )
+    assert [p.name for p in saved] == ["S5P_OFFL_b.nc"]
+
+
+def test_bulk_aborts_immediately_on_token_expiry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Continuing would collect one identical 401 per remaining scene.
+    calls = _stub_get(monkeypatch, _DownloadResponse(status_code=401))
+    scenes = [_scene(f"p{i}", f"S5P_OFFL_{i}.nc") for i in range(5)]
+
+    with pytest.raises(TokenExpiredError):
+        bulk_download(scenes, tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT)
+
+    assert len(calls) == 1
+
+
+def test_bulk_accepts_an_empty_scene_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_get(monkeypatch, _DownloadResponse())
+    assert bulk_download([], tmp_path, "tok", rate_limit_per_hour=RATE_LIMIT) == []
+
+
+# --- ADR-27: token expiry during an unattended run ---------------------------
+
+
+def test_bulk_reauthenticates_and_continues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A CDSE token covers ~17 scenes at the configured pacing; the pilot aborted
+    # at scene 20 of 81. With a provider the run continues instead (ADR-27).
+    calls = _stub_get(
+        monkeypatch,
+        _DownloadResponse(status_code=401),
+        _DownloadResponse(),
+    )
+    scenes = [_scene(f"p{i}", f"S5P_OFFL_{i}.nc") for i in range(3)]
+    tokens = iter(["fresh-1", "fresh-2"])
+
+    saved = bulk_download(
+        scenes,
+        tmp_path,
+        "stale",
+        rate_limit_per_hour=RATE_LIMIT,
+        token_provider=lambda: next(tokens),
+    )
+
+    assert len(saved) == 3
+    assert calls[1]["headers"]["Authorization"] == "Bearer fresh-1"
+
+
+def test_bulk_retries_the_same_scene_not_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The scene that hit the 401 must be the one retried, or it is silently lost.
+    _stub_get(monkeypatch, _DownloadResponse(status_code=401), _DownloadResponse())
+    scenes = [_scene("p0", "S5P_OFFL_0.nc"), _scene("p1", "S5P_OFFL_1.nc")]
+
+    saved = bulk_download(
+        scenes,
+        tmp_path,
+        "stale",
+        rate_limit_per_hour=RATE_LIMIT,
+        token_provider=lambda: "fresh",
+    )
+
+    assert [p.name for p in saved] == ["S5P_OFFL_0.nc", "S5P_OFFL_1.nc"]
+
+
+def test_bulk_without_a_provider_still_aborts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # ADR-15's behaviour is unchanged when no provider is supplied.
+    _stub_get(monkeypatch, _DownloadResponse(status_code=401))
+    with pytest.raises(TokenExpiredError):
+        bulk_download([_scene()], tmp_path, "stale", rate_limit_per_hour=RATE_LIMIT)
+
+
+def test_bulk_gives_up_when_reauthentication_keeps_failing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A provider returning tokens CDSE rejects is a credential problem, not an
+    # expiry, and must surface rather than loop forever (ADR-27).
+    _stub_get(monkeypatch, _DownloadResponse(status_code=401))
+    attempts = []
+
+    def _provider() -> str:
+        attempts.append(1)
+        return "still-bad"
+
+    with pytest.raises(TokenExpiredError):
+        bulk_download(
+            [_scene()],
+            tmp_path,
+            "stale",
+            rate_limit_per_hour=RATE_LIMIT,
+            token_provider=_provider,
+        )
+    assert len(attempts) == acquisition._MAX_REAUTHENTICATIONS
+
+
+def test_bulk_reauth_allowance_resets_after_a_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A 20-hour run needs to re-authenticate a dozen-plus times; the allowance
+    # bounds *consecutive* failures, not the run total.
+    _stub_get(
+        monkeypatch,
+        _DownloadResponse(status_code=401),
+        _DownloadResponse(),
+        _DownloadResponse(status_code=401),
+        _DownloadResponse(),
+        _DownloadResponse(status_code=401),
+        _DownloadResponse(),
+    )
+    scenes = [_scene(f"p{i}", f"S5P_OFFL_{i}.nc") for i in range(3)]
+    provider_calls = []
+
+    saved = bulk_download(
+        scenes,
+        tmp_path,
+        "stale",
+        rate_limit_per_hour=RATE_LIMIT,
+        token_provider=lambda: (provider_calls.append(1), "fresh")[1],
+    )
+
+    assert len(saved) == 3
+    assert len(provider_calls) > acquisition._MAX_REAUTHENTICATIONS - 1

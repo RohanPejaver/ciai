@@ -68,8 +68,14 @@ def load_rois(path: Path | None = None) -> dict[str, ROI]:
 
 ## `src/auth.py`
 ```python
+REQUIRED_ENV_VARS = ("CDSE_USERNAME", "CDSE_PASSWORD", "CDS_API_KEY")
+OPTIONAL_ENV_VARS = ("GEE_PROJECT",)
+"""GEE_PROJECT is optional: nothing in the pipeline calls Earth Engine, so
+requiring it would block setup on an unused credential — ADR-17."""
+
 def load_env() -> dict[str, str]:
     """Load and validate all required environment variables.
+    Returns only REQUIRED_ENV_VARS; optional keys are not included.
     Raises EnvironmentError naming the first missing key."""
 
 def get_cdse_token(username: str, password: str) -> str:
@@ -77,67 +83,176 @@ def get_cdse_token(username: str, password: str) -> str:
     Raises RuntimeError on auth failure."""
 
 def get_gee_client(project: str) -> None:
-    """Initialize Google Earth Engine with the given project ID."""
+    """Initialize Google Earth Engine with the given project ID.
+    Currently unreachable — no module or notebook calls this. Retained as a
+    reserved capability pending the keep-or-remove decision in ADR-17; the
+    caller must supply `project` itself, since load_env no longer returns it."""
 
 def get_cds_client(api_key: str) -> cdsapi.Client:
     """Return a configured CDS API client."""
 ```
 
 ## `src/acquisition.py`
+
+Failure policy, download atomicity, the `rate_limit_per_hour` parameter, and
+client-side OFFL filtering are all settled in
+[architecture_decisions.md](architecture_decisions.md) ADR-15.
+
 ```python
+class TokenExpiredError(RuntimeError):
+    """CDSE rejected the bearer token (HTTP 401/403). Fatal to a bulk run:
+    the caller must re-authenticate via auth.get_cdse_token and re-run.
+    Subclasses RuntimeError, so the documented contract below holds."""
+
 def query_scenes(
     roi: dict, date_start: str, date_end: str, token: str
 ) -> list[dict]:
     """Query CDSE OpenSearch for Sentinel-5P OFFL L2 NO2 scenes
     intersecting the ROI bounding box. roi and date strings follow
-    the data contracts in configuration.md. Returns list of scene
-    metadata dicts."""
+    the data contracts in configuration.md. date_end is inclusive.
+    Paginates until exhausted; NRTI/RPRO products are filtered out by
+    product name (ADR-15). Returns scene metadata dicts sorted by
+    (date, name), deduplicated by product id — see the scene data
+    contract in configuration.md.
+    Raises ValueError on a malformed or inverted date range, RuntimeError
+    on a transport failure or an unexpected response shape."""
 
 def download_scene(
-    scene: dict, dest_dir: Path, token: str
+    scene: dict, dest_dir: Path, token: str, *, rate_limit_per_hour: int
 ) -> Path:
-    """Download a single .nc file with exponential backoff on 429/503.
-    Backoff pacing reads cdse_rate_limit_per_hour from model_params.yaml
+    """Download a single .nc file with exponential backoff on 429/5xx.
+    Backoff pacing comes from cdse_rate_limit_per_hour in model_params.yaml
     (external, mutable fact — not a project judgment call, but still
-    config-sourced since CDSE's tier limits can change independently
-    of this codebase). Skips download if file already exists (idempotent).
-    Returns path to saved file."""
+    config-sourced since CDSE's tier limits can change independently of
+    this codebase), passed explicitly by the caller rather than read here
+    (ADR-14, ADR-15). Skips download if the file already exists
+    (idempotent). Streams to <name>.nc.part and promotes with os.replace,
+    so a partial file never occupies the canonical path (ADR-15).
+    Returns path to saved file.
+    Raises TokenExpiredError on 401/403, RuntimeError on a non-retryable
+    status, a truncated body, or exhausted retries."""
 
 def bulk_download(
-    scenes: list[dict], dest_dir: Path, token: str
+    scenes: list[dict],
+    dest_dir: Path,
+    token: str,
+    *,
+    rate_limit_per_hour: int,
+    token_provider: Callable[[], str] | None = None,
 ) -> list[Path]:
-    """Iterate download_scene across all scenes. Logs progress.
-    Returns list of saved paths."""
+    """Iterate download_scene across all scenes. Logs per-scene progress
+    and a final downloaded/skipped/failed summary. Individual scene
+    failures are logged and skipped.
+
+    token_provider is required in practice for any unattended run: a CDSE
+    token covers ~17 scenes at the configured pacing, measured — the staged
+    pilot aborted at scene 20 of 81 (ADR-27). When supplied, a 401 triggers
+    re-authentication and a retry of the SAME scene, bounded by
+    _MAX_REAUTHENTICATIONS consecutive failures and reset by any success.
+    When omitted, TokenExpiredError aborts the run exactly as ADR-15
+    specified. acquisition.py holds no credentials — the caller closes over
+    auth.get_cdse_token.
+
+    Returns the paths that were saved successfully — a length below
+    len(scenes) means some scenes failed and a re-run should be made."""
+```
+
+## `src/io_utils.py`
+
+Shared file-write primitives. Exists so the three atomic parquet writers
+required by [architecture_decisions.md](architecture_decisions.md) ADR-11
+(`build_no2_daily`, `save_anomaly_daily`, `save_ciai_daily`) share one
+implementation without `signal.py` having to import from `raster.py`.
+
+```python
+def write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
+    """Write df to path via a temp file in the same directory, then
+    os.replace. A crash mid-write never leaves a corrupt file at the
+    canonical path (ADR-11). Creates parent directories as needed."""
 ```
 
 ## `src/raster.py`
+
+Read-path structure (group, swath geometry, qa_value scaling, date source) is
+settled in [architecture_decisions.md](architecture_decisions.md) ADR-18, and
+gap semantics in ADR-19. Both were confirmed against a real product on
+2026-08-07 — do not re-derive them from the ESA documentation.
+
 ```python
 TROPOMI_OFFL_QA_THRESHOLD = 0.75
 """ESA-published recommended minimum qa_value for scientific use of the
 TROPOMI L2 OFFL product. Externally standardized — see
 architecture_decisions.md ADR-08. Not a config value; do not move to YAML."""
 
+PRODUCT_GROUP = "PRODUCT"
+"""Every data variable lives in this netCDF group; the file root has none.
+Opening the root returns an EMPTY dataset rather than raising — ADR-18."""
+
+class RasterError(RuntimeError):
+    """Raised when a .nc file cannot be read or does not match the documented
+    TROPOMI L2 structure. Distinguishable from transport errors so
+    build_no2_daily can skip one bad file without aborting a long run."""
+
 def open_nc(path: Path) -> xr.Dataset:
-    """Open a Sentinel-5P .nc file. Validates presence of
-    nitrogendioxide_tropospheric_column and qa_value variables."""
+    """Open a Sentinel-5P .nc file at group PRODUCT (ADR-18). Reads only the
+    four variables needed (NO2 column, qa_value, latitude, longitude) — never
+    averaging_kernel, which is most of the ~450MB (ADR-03). Validates that the
+    NO2 and qa_value variables are present and that decoded qa_value lies in
+    [0, 1], so an undecoded uint8 file (0-100) fails loudly instead of silently
+    disabling the QA filter. Validates that latitude/longitude are geographic
+    degrees (±90 / ±180, and units attributes when present) — the datum itself
+    is unverifiable, see ADR-21. Attaches the scene's UTC date, taken from the
+    root time_coverage_start attribute, as ds.attrs['scene_date'].
+    Raises RasterError."""
 
 def apply_qa_mask(ds: xr.Dataset, threshold: float = TROPOMI_OFFL_QA_THRESHOLD) -> xr.Dataset:
     """Set NO2 values to NaN where qa_value < threshold."""
 
 def clip_to_roi(ds: xr.Dataset, roi: dict) -> xr.Dataset:
-    """Slice dataset to ROI bounding box. roi follows the data contract
-    in configuration.md."""
+    """Mask the dataset to an ROI bounding box. The product is a swath, not a
+    grid: latitude/longitude are 2-D variables over (time, scanline,
+    ground_pixel), so this builds a boolean mask and calls .where() — .sel()
+    on lat/lon is impossible here (ADR-18). roi follows the data contract in
+    configuration.md. Shape is preserved; out-of-ROI pixels become NaN."""
 
 def extract_roi_mean(ds: xr.Dataset, roi_id: str, date: str) -> dict:
-    """Return {date, roi_id, no2_mean, no2_pixel_count, qa_pass_rate}."""
+    """Return {date, roi_id, no2_mean, no2_pixel_count, qa_pass_rate,
+    roi_pixel_total}. Expects a dataset already clipped and QA-masked.
+    no2_pixel_count counts pixels surviving both; roi_pixel_total counts
+    pixels inside the ROI before QA, and is intermediate only — it is what
+    makes same-day pass rates combinable, and build_no2_daily drops it before
+    saving (ADR-18). A scene not overlapping the ROI returns pixel counts of 0
+    and NaN statistics; build_no2_daily drops those rows."""
 
-def build_no2_daily(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
+def flag_and_interpolate_gaps(
+    df: pd.DataFrame, max_gap_interpolation_days: int
+) -> pd.DataFrame:
+    """Complete the per-ROI daily index over [min, max] observed date for that
+    ROI, then linearly interpolate no2_mean across runs of missing days no
+    longer than max_gap_interpolation_days; longer runs stay NaN (ADR-08).
+    gap=True on every row not directly observed, interpolated or not — so a
+    synthesised value is never indistinguishable from a measured one (ADR-19).
+    Synthesised rows carry no2_pixel_count=0 and qa_pass_rate=NaN, which
+    excludes them from the CIAI composite; see ADR-19 for why that is intended.
+    max_gap_interpolation_days comes from config — no default (ADR-14)."""
+
+def build_no2_daily(
+    nc_paths: list[Path],
+    rois: dict,
+    *,
+    max_gap_interpolation_days: int,
+    dest: Path | None = None,
+) -> pd.DataFrame:
     """Loop all scenes x all ROIs. Where multiple scenes intersect the same
     ROI on the same UTC date, aggregate by pixel-count-weighted mean
     (a scene with more valid pixels contributes more to that day's value) —
     never simple overwrite or naive concat, both of which corrupt the
-    (date, roi_id) key. Enforces (date, roi_id) uniqueness before saving.
-    Saves atomically (architecture_decisions.md ADR-11) to
+    (date, roi_id) key. Drops non-overlapping (scene, ROI) pairs rather than
+    emitting empty rows (ADR-18). Then applies flag_and_interpolate_gaps.
+    Enforces (date, roi_id) uniqueness before saving.
+    A file that cannot be read is logged and skipped, not fatal — one corrupt
+    scene must not end a multi-hour aggregation.
+    Saves atomically (architecture_decisions.md ADR-11) to dest, defaulting to
     data/processed/no2_daily.parquet.
     Schema: date (UTC Timestamp), roi_id (str), no2_mean (float64, mol/m²),
     no2_pixel_count (int64), qa_pass_rate (float64), gap (bool)."""
@@ -148,35 +263,84 @@ def build_no2_daily(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
 def get_lny_dates(years: list[int]) -> list[pd.Timestamp]:
     """Return first day of Lunar New Year for each year using lunardate."""
 
+GOLDEN_WEEK_PERIOD = (10, 1, 10, 7)   # Oct 1-7, the statutory holiday
+MAY_DAY_ANCHOR = (5, 1)
+
 def get_holiday_mask(
     date_range: pd.DatetimeIndex,
     lny_window_days: int,
     golden_week_window_days: int,
     may_day_window_days: int,
 ) -> pd.Series:
-    """Boolean Series, True within the relevant window (symmetric, ±N days)
-    of LNY, Golden Week (Oct 1), or May Day (May 1). All three window
-    values come from config/model_params.yaml (see configuration.md,
-    architecture_decisions.md ADR-05) — no defaults; callers must pass
-    them explicitly. Index matches date_range."""
+    """Boolean Series, True within the window of LNY, Golden Week, or May Day.
+
+    The anchors are NOT uniform (ADR-25):
+      - LNY:         +/- lny_window_days around the lunar new year's FIRST DAY
+      - Golden Week: +/- golden_week_window_days around the PERIOD Oct 1-7,
+                     giving Sep 27 - Oct 11. A single-day anchor would stop
+                     masking on Oct 5 and leave Oct 6-7 — still statutory
+                     holiday — flagged as normal operation.
+      - May Day:     +/- may_day_window_days around May 1, giving Apr 28-May 4.
+                     Deliberately does not span the full May 1-5 statutory
+                     period; see ADR-05.
+
+    All three window values come from config/model_params.yaml (see
+    configuration.md, ADR-05) — no defaults; callers must pass them
+    explicitly. Index matches date_range.
+    The flag ANNOTATES; no stage filters rows on it (ADR-25)."""
 ```
 
 ## `src/correction.py`
 ```python
+OVERPASS_HOURS_UTC = ("02:00", "03:00", "04:00", "05:00", "06:00")
+"""ERA5 hours spanning the Sentinel-5P overpass of China (~03:00-05:00 UTC,
+confirmed in ADR-18). NO2 lives hours, so only wind near overpass can have
+shaped the measured column — ADR-24. Externally determined by the satellite's
+orbit, not a project judgment call, so it is a constant rather than config."""
+
+class WindCorrectionError(ValueError):
+    """Wind data is missing, malformed, or does not match the documented
+    schema. Distinct from an unstable fit, which falls back rather than
+    raising (ADR-24)."""
+
 def fetch_era5_wind(
     roi: dict, date_start: str, date_end: str, cds_client: cdsapi.Client
 ) -> pd.DataFrame:
-    """Fetch ERA5 10m u/v wind components for ROI bounding box.
-    Returns daily wind speed (m/s) per ROI.
+    """Fetch ERA5 10m u/v wind components for the ROI bounding box.
+    Wind speed is the SCALAR mean of hourly sqrt(u^2+v^2) over
+    OVERPASS_HOURS_UTC, spatially averaged across the ROI box — never the
+    magnitude of vector-averaged components, which lets opposing directions
+    cancel and reports calm for a windy day (ADR-24).
+    Requires an accepted ERA5 licence on the CDS account; the request is
+    queued server-side and can take minutes.
     Schema: date (UTC Timestamp), roi_id (str), wind_speed_ms (float64)."""
 
 def apply_wind_correction(
-    anomaly_df: pd.DataFrame, wind_df: pd.DataFrame
+    anomaly_df: pd.DataFrame,
+    wind_df: pd.DataFrame,
+    *,
+    min_observations: int,
 ) -> pd.DataFrame:
     """OLS regression of anomaly_score (NOT raw NO2) on wind speed per ROI —
     see architecture_decisions.md ADR-04. anomaly_df must already contain
     an anomaly_score column, i.e. must be the output of
     signal.compute_anomaly, not raw no2_daily.
+
+    Removes the wind SLOPE only, keeping the intercept:
+        wind_corrected_anomaly = anomaly_score - slope*(wind - mean_wind)
+    Literal OLS residuals would be demeaned, forcing every ROI's mean
+    corrected anomaly to exactly zero and erasing real economic signal
+    (ADR-24 refines ADR-04's "residuals" wording).
+
+    min_observations is required and keyword-only: below it, or on a
+    degenerate fit (no variance in wind), the ROI is left UNCORRECTED —
+    wind_corrected_anomaly = anomaly_score — and logged, rather than having a
+    noise-driven slope applied (ADR-24). From config
+    (min_wind_correction_observations), no default (ADR-14).
+
+    Rows with NaN anomaly_score or missing wind are excluded from the fit and
+    emit NaN. Never divides by wind speed, so near-calm days are not a
+    numerical hazard (ADR-24).
     Returns anomaly_df with added column wind_corrected_anomaly (float64)."""
 ```
 
@@ -189,16 +353,31 @@ def compute_baseline(
     lookback_years (from config/model_params.yaml — see configuration.md,
     architecture_decisions.md ADR-10). For each (date, roi_id), baseline =
     median(no2_mean) over the same ISO week number in the trailing
-    lookback_years years. No default for lookback_years — must be passed
-    explicitly from config.
+    lookback_years years, EXCLUDING the observation's own year: for a date in
+    year Y the window is Y-1 .. Y-lookback_years (ADR-23). Including Y would
+    put the observation inside its own baseline and damp exactly the large
+    deviations the index exists to detect. No default for lookback_years —
+    must be passed explicitly from config.
+    MUST exclude gap=True rows from the median (ADR-20): interpolated values
+    are reconstructions, and admitting them would let synthesized data set the
+    baseline for other days, including fully observed ones. baseline_years_used
+    counts years with at least one OBSERVED same-week value, so ADR-10's
+    low_confidence_baseline keeps its meaning.
     Returns df with added columns baseline (float64) and
     baseline_years_used (int64, count of years actually available,
     may be < lookback_years for early dates — see ADR-10)."""
 
 def compute_anomaly(
-    no2_df: pd.DataFrame, baseline_df: pd.DataFrame
+    no2_df: pd.DataFrame, baseline_df: pd.DataFrame, *, lookback_years: int
 ) -> pd.DataFrame:
     """(observed - baseline) / baseline per ROI.
+    lookback_years is required and keyword-only (ADR-23): the spec derived
+    low_confidence_baseline from it without giving the function the value.
+    From config, no default (ADR-14).
+    A baseline that is missing or <= 0 yields anomaly_score = NaN rather than
+    a division artefact — TROPOMI NO2 retrievals go legitimately negative over
+    clean regions, and a negative denominator would invert the sign of the
+    result (ADR-23).
     Returns df with added columns anomaly_score (float64) and
     low_confidence_baseline (bool, = baseline_years_used < lookback_years,
     per ADR-10). This is the anomaly_df consumed by
@@ -217,8 +396,28 @@ def build_ciai_score(
     ADR-09). No defaults for the two thresholds — must be passed
     explicitly from config. weights param reserved for future
     GDP-weighting.
+    Interpolated ROI-days carry qa_pass_rate=NaN and MUST remain excluded
+    (ADR-20). Do not fillna, coerce, or dropna in any way that would admit
+    them, and assert the exclusion directly in tests rather than relying on
+    NaN comparison semantics holding by accident.
+    Requires a wind_corrected_anomaly column (from
+    correction.apply_wind_correction). Raises rather than falling back to the
+    uncorrected anomaly_score: ADR-04 makes wind correction non-negotiable, and
+    a silent fallback would ship the confounded index it exists to prevent.
     Schema: date, ciai_score (float64), roi_count (int64),
     low_coverage (bool)."""
+
+def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
+    """Report the gap and low-coverage fractions as SEPARATE numbers, plus the
+    attribution split ADR-20 requires before either can be interpreted.
+    Attribution keys on qa_pass_rate.isna(), NOT on gap (ADR-26): gap means
+    "no usable measurement" and so includes fully-clouded ROI-days that WERE
+    observed, which are a weather problem, not an acquisition shortfall.
+    Returns {gap_fraction, low_coverage_fraction,
+    low_coverage_dates_all_interpolated, low_coverage_dates_below_threshold,
+    n_roi_days, n_dates}. Never combine these into one "coverage" figure: a
+    gap is fixed by downloading more scenes, a below-threshold day by
+    revisiting roi_qa_pass_rate_threshold (ADR-20, ADR-23)."""
 
 def save_anomaly_daily(df: pd.DataFrame, path: Path) -> None:
     """Validate schema then save atomically (ADR-11) to

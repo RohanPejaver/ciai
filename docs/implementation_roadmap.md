@@ -21,7 +21,7 @@ A phase is done when **all** items are checked. Rationale for each gate's specif
 ## Phase 0 — Setup
 - [ ] All libraries install without error in a fresh Colab session
 - [ ] CDSE bearer token returned successfully
-- [ ] GEE initialized with project ID
+- [x] ~~GEE initialized with project ID~~ — dropped as a gate; GEE is optional (ADR-17)
 - [ ] CDS API key validated
 - [ ] `00_setup_and_auth.ipynb` runs top-to-bottom after credential entry only
 
@@ -44,7 +44,7 @@ Do not proceed to Phase 3 until all items pass.
 - [ ] COVID drop (Feb–Mar 2020) visible in CIAI time series — visually dramatic, not subtle. Note: this period's baseline is built on a 1-year lookback, not the full 3 (ADR-10) — a known, documented limitation, not a gate failure, but must be stated in MODEL_CARD.md
 - [ ] LNY drop visible in every year of the series
 - [ ] Wind correction reduces residual variance in at least `min_wind_correction_pass_fraction` (0.75, i.e. 3 of 4) ROIs
-- [ ] Actual `low_coverage=True` fraction across the series reported (ADR-09)
+- [ ] Actual `low_coverage=True` fraction across the series reported (ADR-09), **alongside the `gap=True` fraction and the attribution split** — `signal.summarize_coverage` returns all of them, and ADR-20/ADR-26 require they never be merged into one number
 - [ ] Both parquet writes verified atomic (ADR-11)
 - [ ] `02_signal_engineering.ipynb` runs top-to-bottom reproducibly
 

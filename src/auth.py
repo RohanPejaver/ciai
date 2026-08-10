@@ -21,7 +21,13 @@ CDSE_TOKEN_URL = (
 
 CDS_API_URL = "https://cds.climate.copernicus.eu/api"
 
-REQUIRED_ENV_VARS = ("CDSE_USERNAME", "CDSE_PASSWORD", "GEE_PROJECT", "CDS_API_KEY")
+# GEE_PROJECT is deliberately absent: no pipeline module calls Earth Engine
+# (acquisition goes through CDSE, wind through CDS), so requiring it would block
+# setup on a credential nothing consumes. get_gee_client still reads it from the
+# environment if a GEE-backed step is ever added — see ADR-17.
+REQUIRED_ENV_VARS = ("CDSE_USERNAME", "CDSE_PASSWORD", "CDS_API_KEY")
+
+OPTIONAL_ENV_VARS = ("GEE_PROJECT",)
 
 # CDSE's token endpoint is a Keycloak public client; the id is fixed and public,
 # not a secret.
@@ -127,7 +133,9 @@ def get_gee_client(project: str) -> None:
 
     Reserved capability: no pipeline module currently calls Earth Engine
     (acquisition goes through CDSE, wind through CDS). Kept so a GEE-backed
-    step can be added without a Phase 0 change.
+    step can be added without a Phase 0 change — but ``GEE_PROJECT`` is not a
+    required environment variable, so callers must supply the project id
+    themselves rather than expecting :func:`load_env` to return one (ADR-17).
 
     Args:
         project: Google Cloud project ID registered for Earth Engine use.

@@ -1,3 +1,9 @@
+[build-system]
+# Declared explicitly: without this, pip falls back to a legacy setuptools
+# shim, and an install that depends on a fallback is not reproducible (ADR-22).
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ciai"
 version = "0.1.0"
@@ -8,7 +14,11 @@ dependencies = [
     "earthengine-api",
     "lunardate",
     "netCDF4",
-    "numpy",
+    # Upper bound is not ours: shap depends on numba, and numba requires
+    # numpy<2.5. Without it a resolver picks numpy 2.5.x, then walks numba back
+    # to a 2021 release whose llvmlite requires Python<3.10 — producing a
+    # lockfile that cannot be installed at all (ADR-22).
+    "numpy<2.5",
     "pandas",
     "plotly",
     "pyarrow",
@@ -23,10 +33,23 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["black", "mypy", "pytest", "responses"]
+# uv owns dependency resolution: it compiles requirements.lock from this file,
+# so pyproject.toml stays the single source of truth (ADR-22).
+dev = ["black", "mypy", "pytest", "uv"]
+
+[tool.setuptools]
+# Stated explicitly rather than left to auto-discovery: the repo root holds
+# several importable-looking directories (tests, scripts, notebooks) and an
+# ambiguous layout is the kind of thing that resolves differently on another
+# machine (ADR-22).
+packages = ["src"]
 
 [tool.black]
 line-length = 88
+# Pinned to the requires-python floor, not the interpreter we happen to run:
+# emitted syntax must stay valid on the lowest version the project claims to
+# support. Left unset, Black infers a target and warns.
+target-version = ["py311"]
 
 [tool.pytest.ini_options]
 # Tests import `src.*` directly; the package is not pip-installed.

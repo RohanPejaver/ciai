@@ -47,7 +47,7 @@ Both written atomically ([architecture_decisions.md](architecture_decisions.md) 
 | Colab session reset | Save .parquet to Google Drive after every major step, using atomic writes (ADR-11) so a mid-write crash never leaves a corrupt canonical file |
 | CDSE rate limit (free tier) | Exponential backoff in acquisition.py, paced from `cdse_rate_limit_per_hour` in config (currently 100/hr — an external, mutable fact, kept in config rather than hardcoded since CDSE can change tier limits independently of this codebase); bulk download takes ~20h wall time across sessions |
 | Large .nc files OOM in Colab | Clip to ROI bounding box before loading full array — never load full scene |
-| Mixed projections | All geometries in WGS84 (EPSG:4326) — validate on open_nc() |
+| Mixed projections | S5P lat/lon are supplied as WGS84 degrees with **no embedded CRS metadata to validate against** — no CRS variable, no `grid_mapping`, no EPSG code. The datum is therefore an assumption about the data source, not a runtime check (ADR-21). What `open_nc()` does verify is that the coordinates are geographic degrees at all: latitude within ±90, longitude within ±180, and units attributes matching `degrees_north`/`degrees_east` when present. That catches a projected CRS, which would otherwise clip to an empty ROI and read as missing data |
 | LNY date drift | lunardate library only — never hardcoded dates |
 | Wind dispersion false signal | ERA5 correction applied to the anomaly (not raw NO2) before composite scoring — ADR-04 |
 | Boundary layer height variation | Documented limitation in MODEL_CARD.md — not corrected |

@@ -1,0 +1,762 @@
+"""Sentinel-5P L2 NO2 scene discovery and download from CDSE.
+
+Phase 1's entry point: ``query_scenes`` asks the CDSE OData catalogue which
+products intersect an ROI over a date range, and ``download_scene`` /
+``bulk_download`` fetch them into ``data/raw/``, idempotently and atomically, so
+a run interrupted by a Colab session reset resumes without re-fetching or
+corrupting anything (see ``docs/architecture_decisions.md`` ADR-07, ADR-15).
+
+Every endpoint, field name, and payload format here was confirmed against the
+live service on 2026-08-07 — see ADR-16, and re-run
+``scripts/verify_live_cdse.py`` to re-verify. In particular the catalogue is
+OData (the older resto/OpenSearch API is gone), and products arrive as raw
+NetCDF-4, so nothing here unzips anything.
+
+Nothing here interprets the ``.nc`` payloads — that is ``raster.py``'s job.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from datetime import datetime
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import requests
+
+LOGGER = logging.getLogger(__name__)
+
+# The OData product catalogue. The older resto/OpenSearch API returns 404 for
+# every collection spelling — ADR-16.
+CDSE_CATALOGUE_URL = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products"
+
+# Downloads address the download host directly. Requesting $value on the
+# catalogue host 301-redirects here, and HTTP clients drop the Authorization
+# header across a cross-host redirect, producing a 401 that looks exactly like
+# an expired token and would abort the whole bulk run — ADR-16.
+CDSE_DOWNLOAD_URL_TEMPLATE = (
+    "https://download.dataspace.copernicus.eu/odata/v1/Products({id})/$value"
+)
+
+CDSE_COLLECTION = "SENTINEL-5P"
+
+# CDSE's product type code for the TROPOMI L2 tropospheric NO2 column.
+S5P_NO2_PRODUCT_TYPE = "L2__NO2___"
+
+# Processing-mode markers accepted from the product name. RPRO is the only
+# stream available before ~2022-07 (it covers the COVID validation window) and
+# OFFL the only one after; the two are disjoint, so accepting both cannot
+# double-count an overpass. NRTI — the low-latency, lower-quality tier — is
+# excluded. Confirmed by live query, ADR-16.
+ACCEPTED_PROCESSING_MODES = ("OFFL", "RPRO")
+
+_DATE_FORMAT = "%Y-%m-%d"
+_SECONDS_PER_HOUR = 3600
+
+# Operational constants for talking to CDSE. These are transport mechanics, not
+# analysis parameters: none of them can change a value in no2_daily.parquet, so
+# they are named constants here rather than entries in model_params.yaml (see
+# docs/coding_standards.md — the magic-number policy governs thresholds that
+# reflect a project judgment call about the *result*).
+_RESULTS_PER_PAGE = 1000
+# OData paginates by following @odata.nextLink; the cap only bounds a runaway
+# loop if the service ever stops terminating the chain.
+_MAX_PAGES = 500
+_QUERY_TIMEOUT_SECONDS = 60
+# (connect, read): a read timeout must tolerate CDSE's slow first byte on a
+# several-hundred-megabyte product.
+_DOWNLOAD_TIMEOUT_SECONDS = (30, 300)
+_DOWNLOAD_CHUNK_BYTES = 1024 * 1024
+_MAX_DOWNLOAD_ATTEMPTS = 5
+# Consecutive re-authentications tolerated before a 401 is treated as a
+# credential problem rather than an expiry. Reset by any successful download,
+# so a long run re-authenticates as often as it genuinely needs to (ADR-27).
+_MAX_REAUTHENTICATIONS = 3
+_BACKOFF_BASE_SECONDS = 5.0
+_MAX_BACKOFF_SECONDS = 600.0
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_UNAUTHORIZED_STATUS_CODES = frozenset({401, 403})
+
+_SCENE_KEYS = ("id", "name", "date", "download_url")
+
+
+class TokenExpiredError(RuntimeError):
+    """CDSE rejected the bearer token (HTTP 401/403).
+
+    Fatal to a bulk run: CDSE tokens live on the order of minutes while a full
+    download spans hours, so the caller must re-authenticate via
+    :func:`src.auth.get_cdse_token` and re-run. Subclasses ``RuntimeError`` so
+    callers that only catch ``RuntimeError`` still behave correctly (ADR-15).
+    """
+
+
+def query_scenes(roi: dict, date_start: str, date_end: str, token: str) -> list[dict]:
+    """Query the CDSE OData catalogue for Sentinel-5P L2 NO2 scenes over an ROI.
+
+    Products are returned in both accepted processing modes (OFFL and RPRO);
+    NRTI is filtered out client-side. See ADR-16 for why RPRO is required.
+
+    Args:
+        roi: The ``roi`` data contract from ``docs/configuration.md``; only the
+            bounding-box keys and ``id`` are read here.
+        date_start: Inclusive UTC start date, ``"YYYY-MM-DD"``.
+        date_end: Inclusive UTC end date, ``"YYYY-MM-DD"``.
+        token: CDSE bearer token from :func:`src.auth.get_cdse_token`.
+
+    Returns:
+        Scene dicts (the ``scene`` contract in ``docs/configuration.md``),
+        deduplicated by product id and sorted by ``(date, name)``. Empty if the
+        window genuinely contains no products in an accepted processing mode.
+
+    Raises:
+        ValueError: If a date is malformed or ``date_end`` precedes
+            ``date_start``.
+        RuntimeError: On a transport failure, a non-200 response, or a response
+            whose shape does not match the documented catalogue contract.
+    """
+    _parse_date(date_start, "date_start")
+    _parse_date(date_end, "date_end")
+    if date_end < date_start:
+        raise ValueError(
+            f"date_end ({date_end}) must not precede date_start ({date_start})"
+        )
+
+    url: str | None = CDSE_CATALOGUE_URL
+    params: dict[str, Any] | None = {
+        "$filter": build_product_filter(roi, date_start, date_end),
+        "$top": _RESULTS_PER_PAGE,
+        "$orderby": "ContentDate/Start asc",
+    }
+    scenes: dict[str, dict] = {}
+    excluded = 0
+
+    for _ in range(_MAX_PAGES):
+        entries, url = _fetch_catalogue_page(url=url, params=params, token=token)
+        # @odata.nextLink is a fully-formed URL: the filter is already baked in.
+        params = None
+        for entry in entries:
+            scene = _to_scene(entry)
+            if _processing_mode(scene["name"]) not in ACCEPTED_PROCESSING_MODES:
+                excluded += 1
+                continue
+            scenes.setdefault(scene["id"], scene)
+        if url is None:
+            break
+    else:
+        raise RuntimeError(
+            f"CDSE catalogue returned more than {_MAX_PAGES} pages for ROI "
+            f"{roi.get('id')!r} between {date_start} and {date_end}; "
+            "narrow the date range."
+        )
+
+    LOGGER.info(
+        "ROI %s: %d scenes found between %s and %s (%d excluded by processing mode)",
+        roi.get("id"),
+        len(scenes),
+        date_start,
+        date_end,
+        excluded,
+    )
+    return sorted(scenes.values(), key=lambda scene: (scene["date"], scene["name"]))
+
+
+def build_product_filter(roi: dict, date_start: str, date_end: str) -> str:
+    """Build the OData ``$filter`` expression for one ROI and date window.
+
+    Public because ``scripts/verify_live_cdse.py`` re-checks the live catalogue
+    with the exact expression the pipeline uses, rather than a paraphrase of it.
+
+    Args:
+        roi: The ``roi`` data contract; only the bounding-box keys are read.
+        date_start: Inclusive UTC start date, ``"YYYY-MM-DD"``.
+        date_end: Inclusive UTC end date, ``"YYYY-MM-DD"``.
+
+    Returns:
+        An OData filter selecting Sentinel-5P L2 NO2 products whose footprint
+        intersects the ROI box within the window. Processing-mode filtering is
+        deliberately not expressed here — it happens client-side on the product
+        name, which cannot fail open (ADR-15, ADR-16).
+    """
+    polygon = _bbox_polygon(roi)
+    return (
+        f"Collection/Name eq '{CDSE_COLLECTION}' "
+        f"and contains(Name,'{S5P_NO2_PRODUCT_TYPE}') "
+        f"and OData.CSC.Intersects(area=geography'SRID=4326;{polygon}') "
+        f"and ContentDate/Start gt {date_start}T00:00:00.000Z "
+        # date_end is inclusive, so the window runs to the end of that day.
+        f"and ContentDate/Start lt {date_end}T23:59:59.999Z"
+    )
+
+
+def download_scene(
+    scene: dict, dest_dir: Path, token: str, *, rate_limit_per_hour: int
+) -> Path:
+    """Download one scene's ``.nc`` file, idempotently and atomically.
+
+    Returns immediately if the file is already present, which is what makes
+    acquisition resumable across Colab session resets (ADR-07). The body is
+    streamed to a ``.part`` sibling and promoted with :func:`os.replace`, so an
+    interrupted download never leaves a truncated file at the canonical path
+    where the resume check would skip it forever (ADR-15).
+
+    Args:
+        scene: The ``scene`` data contract from ``docs/configuration.md``.
+        dest_dir: Destination directory, created if absent. Normally
+            ``data/raw/``.
+        token: CDSE bearer token.
+        rate_limit_per_hour: ``cdse_rate_limit_per_hour`` from
+            ``config/model_params.yaml``, passed explicitly by the caller
+            (ADR-14). Sets the floor on retry backoff.
+
+    Returns:
+        Path to the saved file.
+
+    Raises:
+        ValueError: If ``scene`` is missing a required key or
+            ``rate_limit_per_hour`` is not positive.
+        TokenExpiredError: On HTTP 401/403 — re-authenticate and re-run.
+        RuntimeError: On a non-retryable status, a body that disagrees with the
+            server's ``Content-Length``, or exhausted retries.
+    """
+    _validate_scene(scene)
+    min_interval = _min_request_interval_seconds(rate_limit_per_hour)
+
+    dest = scene_path(scene, dest_dir)
+    if dest.exists() and dest.stat().st_size > 0:
+        LOGGER.debug("Skipping %s: already downloaded", dest.name)
+        return dest
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".part")
+
+    last_error = ""
+    for attempt in range(1, _MAX_DOWNLOAD_ATTEMPTS + 1):
+        try:
+            _stream_to_file(scene["download_url"], token, partial)
+        except TokenExpiredError:
+            partial.unlink(missing_ok=True)
+            raise
+        except _RetryableDownloadError as exc:
+            partial.unlink(missing_ok=True)
+            last_error = str(exc)
+            if attempt == _MAX_DOWNLOAD_ATTEMPTS:
+                break
+            delay = _backoff_seconds(attempt, exc.retry_after, min_interval)
+            LOGGER.warning(
+                "%s: %s — retrying in %.0fs (attempt %d/%d)",
+                scene["name"],
+                exc,
+                delay,
+                attempt,
+                _MAX_DOWNLOAD_ATTEMPTS,
+            )
+            time.sleep(delay)
+        except RuntimeError:
+            partial.unlink(missing_ok=True)
+            raise
+        else:
+            os.replace(partial, dest)
+            LOGGER.info("Downloaded %s (%d bytes)", dest.name, dest.stat().st_size)
+            return dest
+
+    raise RuntimeError(
+        f"Giving up on {scene['name']} after {_MAX_DOWNLOAD_ATTEMPTS} attempts. "
+        f"Last error: {last_error}"
+    )
+
+
+def bulk_download(
+    scenes: list[dict],
+    dest_dir: Path,
+    token: str,
+    *,
+    rate_limit_per_hour: int,
+    token_provider: Callable[[], str] | None = None,
+) -> list[Path]:
+    """Download every scene, logging progress and surviving individual failures.
+
+    A single unavailable product must not end a run that takes ~20 hours, so
+    per-scene failures are logged and skipped; a re-run retries them for free
+    because completed scenes are skipped.
+
+    A CDSE token lives ~10 minutes, which at the configured pacing covers only
+    ~17 scenes — measured, not estimated: the staged pilot aborted at scene 20
+    of 81 (ADR-27). Supply ``token_provider`` for an unattended run and expiry
+    is handled in place; omit it and expiry stays fatal exactly as ADR-15
+    specified.
+
+    Args:
+        scenes: Scene dicts, typically from :func:`query_scenes`.
+        dest_dir: Destination directory, normally ``data/raw/``.
+        token: CDSE bearer token to start with.
+        rate_limit_per_hour: ``cdse_rate_limit_per_hour`` from
+            ``config/model_params.yaml``. Paces the gap between successive
+            downloads so the run stays inside CDSE's free-tier quota.
+        token_provider: Optional callable returning a fresh bearer token. On a
+            401 the current scene is retried with a new token, up to
+            ``_MAX_REAUTHENTICATIONS`` consecutive times. ``acquisition.py``
+            holds no credentials: the caller closes over
+            :func:`src.auth.get_cdse_token`, keeping auth in ``auth.py``
+            (ADR-27 resolving ADR-15's objection).
+
+    Returns:
+        Paths saved successfully, in input order. A length below ``len(scenes)``
+        means some scenes failed — the summary log names how many.
+
+    Raises:
+        ValueError: If ``rate_limit_per_hour`` is not positive.
+        TokenExpiredError: If the token is rejected and no ``token_provider``
+            was given, or if re-authentication keeps producing rejected tokens
+            — that is a credential problem, not an expiry, and must surface.
+    """
+    min_interval = _min_request_interval_seconds(rate_limit_per_hour)
+
+    saved: list[Path] = []
+    skipped = 0
+    failed = 0
+    reauthentications = 0
+    total = len(scenes)
+
+    for index, scene in enumerate(scenes, start=1):
+        name = scene.get("name", "<unnamed>")
+        already_present = _is_already_downloaded(scene, dest_dir)
+        LOGGER.info("[%d/%d] %s", index, total, name)
+        try:
+            token, reauthentications = _download_with_reauth(
+                scene,
+                dest_dir,
+                token,
+                rate_limit_per_hour=rate_limit_per_hour,
+                token_provider=token_provider,
+                reauthentications=reauthentications,
+                saved=saved,
+                index=index,
+                total=total,
+            )
+        except TokenExpiredError:
+            LOGGER.error(
+                "Token rejected at scene %d/%d; aborting. Re-authenticate and "
+                "re-run — the %d completed scenes will be skipped.",
+                index,
+                total,
+                len(saved),
+            )
+            raise
+        except (RuntimeError, ValueError) as exc:
+            failed += 1
+            LOGGER.error("[%d/%d] %s failed: %s", index, total, name, exc)
+            continue
+
+        if already_present:
+            skipped += 1
+        elif index < total:
+            # Pace only real network fetches; skipped files cost CDSE nothing.
+            time.sleep(min_interval)
+
+    LOGGER.info(
+        "Bulk download complete: %d downloaded, %d already present, %d failed",
+        len(saved) - skipped,
+        skipped,
+        failed,
+    )
+    return saved
+
+
+def _download_with_reauth(
+    scene: dict,
+    dest_dir: Path,
+    token: str,
+    *,
+    rate_limit_per_hour: int,
+    token_provider: Callable[[], str] | None,
+    reauthentications: int,
+    saved: list[Path],
+    index: int,
+    total: int,
+) -> tuple[str, int]:
+    """Download one scene, re-authenticating in place if the token has expired.
+
+    Retrying here rather than inside :func:`download_scene` keeps that function
+    a pure single-scene unit with no auth awareness: the expiry is a run-level
+    concern, since it is the loop that outlives the token (ADR-27).
+
+    Args:
+        saved: The caller's results list, appended to on success so a scene is
+            recorded exactly once regardless of how many attempts it took.
+        reauthentications: Consecutive re-auths so far; reset on success.
+
+    Returns:
+        The token now in use (possibly refreshed) and the updated consecutive
+        re-authentication count.
+
+    Raises:
+        TokenExpiredError: If no provider was given, or the allowance is spent.
+    """
+    while True:
+        try:
+            saved.append(
+                download_scene(
+                    scene, dest_dir, token, rate_limit_per_hour=rate_limit_per_hour
+                )
+            )
+        except TokenExpiredError:
+            if token_provider is None:
+                raise
+            if reauthentications >= _MAX_REAUTHENTICATIONS:
+                LOGGER.error(
+                    "Token rejected %d times in a row at scene %d/%d; this is a "
+                    "credential problem, not an expiry.",
+                    reauthentications,
+                    index,
+                    total,
+                )
+                raise
+            reauthentications += 1
+            LOGGER.warning(
+                "Token expired at scene %d/%d; re-authenticating (%d/%d) and "
+                "retrying (ADR-27)",
+                index,
+                total,
+                reauthentications,
+                _MAX_REAUTHENTICATIONS,
+            )
+            token = token_provider()
+            continue
+        # A success means the new token works, so the allowance resets.
+        return token, 0
+
+
+def scene_path(scene: dict, dest_dir: Path) -> Path:
+    """Return the canonical local path for a scene.
+
+    Shared by the download and the resume check so the two can never disagree
+    about where a scene lives.
+
+    Args:
+        scene: The ``scene`` data contract from ``docs/configuration.md``.
+        dest_dir: Destination directory, normally ``data/raw/``.
+
+    Returns:
+        ``dest_dir`` joined with the product name. CDSE's ``Name`` already ends
+        in ``.nc`` (confirmed live, ADR-16), and the payload is a raw NetCDF-4
+        file rather than an archive, so the path is directly openable by
+        ``raster.open_nc``. The extension branch below is defensive only.
+    """
+    name = scene["name"]
+    return dest_dir / (name if name.endswith(".nc") else f"{name}.nc")
+
+
+class _RetryableDownloadError(RuntimeError):
+    """A transient download failure worth another attempt.
+
+    Internal to this module: it never escapes ``download_scene``, which either
+    retries it or converts exhausted retries into a plain ``RuntimeError``.
+    """
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _bbox_polygon(roi: dict) -> str:
+    """Render an ROI bounding box as a closed WKT polygon ring.
+
+    OData spatial filtering takes a polygon, not a bounding box; the ring must
+    repeat its first vertex to close.
+    """
+    min_lon, min_lat = roi["min_lon"], roi["min_lat"]
+    max_lon, max_lat = roi["max_lon"], roi["max_lat"]
+    corners = (
+        (min_lon, min_lat),
+        (max_lon, min_lat),
+        (max_lon, max_lat),
+        (min_lon, max_lat),
+        (min_lon, min_lat),
+    )
+    return "POLYGON((" + ",".join(f"{lon} {lat}" for lon, lat in corners) + "))"
+
+
+def _processing_mode(name: str) -> str:
+    """Extract the processing-mode field from a Sentinel-5P product name.
+
+    Names are underscore-delimited with the mode in the second position, e.g.
+    ``S5P_OFFL_L2__NO2____...`` or ``S5P_RPRO_L2__NO2____...``.
+
+    Returns:
+        The mode marker, or an empty string if the name does not parse — which
+        excludes the product, since an unrecognised name is not a mode we have
+        agreed to accept.
+    """
+    parts = name.split("_")
+    return parts[1] if len(parts) > 1 else ""
+
+
+def _fetch_catalogue_page(
+    *, url: str | None, params: dict[str, Any] | None, token: str
+) -> tuple[list[dict], str | None]:
+    """Fetch one page of OData catalogue results.
+
+    Args:
+        url: The page URL. The first call passes the catalogue root with
+            ``params``; subsequent calls pass the ``@odata.nextLink`` returned
+            by the previous page, which already carries the query.
+        params: Query parameters for the first page only; None thereafter.
+        token: CDSE bearer token.
+
+    Returns:
+        The page's product entries, and the next page's URL (None when the
+        result set is exhausted).
+
+    Raises:
+        TokenExpiredError: On HTTP 401/403.
+        RuntimeError: On a transport failure, a non-200 status, or a body
+            without the documented ``value`` list.
+    """
+    if url is None:
+        raise RuntimeError("Catalogue page URL is missing.")
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=_QUERY_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"CDSE catalogue query failed: {exc}") from exc
+
+    if response.status_code in _UNAUTHORIZED_STATUS_CODES:
+        raise TokenExpiredError(
+            f"CDSE rejected the bearer token (HTTP {response.status_code}). "
+            "Re-authenticate with auth.get_cdse_token."
+        )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"CDSE catalogue query returned HTTP {response.status_code}."
+        )
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("CDSE catalogue returned a non-JSON body.") from exc
+
+    entries = payload.get("value") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise RuntimeError(
+            "CDSE catalogue response has no 'value' list; the catalogue "
+            "contract may have changed."
+        )
+
+    next_link = payload.get("@odata.nextLink")
+    return entries, next_link if isinstance(next_link, str) and next_link else None
+
+
+def _to_scene(entry: dict) -> dict:
+    """Convert one OData product entry into the ``scene`` contract.
+
+    Field placement was confirmed live (ADR-16): identity is top-level ``Id`` /
+    ``Name``, and sensing start is ``ContentDate.Start``. There is no
+    ``properties`` envelope.
+
+    Raises:
+        RuntimeError: If the entry lacks an Id, Name, or parseable sensing start
+            date. This is loud on purpose: a missing field means the catalogue
+            contract changed, and silently dropping products would leave
+            unexplained holes in the time series.
+    """
+    if not isinstance(entry, dict):
+        raise RuntimeError(f"CDSE catalogue entry is not an object: {entry!r}")
+
+    product_id = entry.get("Id")
+    name = entry.get("Name")
+    content_date = entry.get("ContentDate")
+    start = content_date.get("Start") if isinstance(content_date, dict) else None
+
+    if not isinstance(product_id, str) or not product_id:
+        raise RuntimeError(f"CDSE catalogue entry has no Id: {entry!r}")
+    if not isinstance(name, str) or not name:
+        raise RuntimeError(f"CDSE product {product_id} has no Name.")
+    if not isinstance(start, str) or len(start) < len(_DATE_FORMAT):
+        raise RuntimeError(
+            f"CDSE product {product_id} has no usable ContentDate.Start."
+        )
+
+    date = start[:10]
+    _parse_date(date, f"ContentDate.Start of product {product_id}", error=RuntimeError)
+
+    return {
+        "id": product_id,
+        "name": name,
+        "date": date,
+        "download_url": CDSE_DOWNLOAD_URL_TEMPLATE.format(id=product_id),
+    }
+
+
+def _stream_to_file(url: str, token: str, partial: Path) -> None:
+    """Stream one product to ``partial``, verifying the byte count.
+
+    Raises:
+        TokenExpiredError: On HTTP 401/403.
+        _RetryableDownloadError: On a transport error or a retryable status.
+        RuntimeError: On any other non-200 status, or if the bytes written
+            disagree with the server's ``Content-Length`` — a truncated body
+            must never be promoted to the canonical path (ADR-15).
+    """
+    expected: int | None = None
+    written = 0
+    try:
+        with requests.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            stream=True,
+            timeout=_DOWNLOAD_TIMEOUT_SECONDS,
+        ) as response:
+            if response.status_code in _UNAUTHORIZED_STATUS_CODES:
+                raise TokenExpiredError(
+                    f"CDSE rejected the bearer token (HTTP "
+                    f"{response.status_code}). Re-authenticate with "
+                    "auth.get_cdse_token and re-run; completed scenes are "
+                    "skipped on resume."
+                )
+            if response.status_code in _RETRYABLE_STATUS_CODES:
+                raise _RetryableDownloadError(
+                    f"HTTP {response.status_code}",
+                    retry_after=_parse_retry_after(response.headers.get("Retry-After")),
+                )
+            if response.status_code != 200:
+                raise RuntimeError(f"Download failed with HTTP {response.status_code}.")
+
+            expected = _parse_content_length(response.headers.get("Content-Length"))
+            with partial.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=_DOWNLOAD_CHUNK_BYTES):
+                    if chunk:
+                        handle.write(chunk)
+                        written += len(chunk)
+    except requests.RequestException as exc:
+        raise _RetryableDownloadError(f"transport error: {exc}") from exc
+
+    if expected is not None and written != expected:
+        raise _RetryableDownloadError(
+            f"truncated download: got {written} bytes, expected {expected}"
+        )
+    if written == 0:
+        raise _RetryableDownloadError("server returned an empty body")
+
+
+def _backoff_seconds(
+    attempt: int, retry_after: float | None, min_interval: float
+) -> float:
+    """Return the delay before the next attempt.
+
+    The server's ``Retry-After`` wins when present — it is the authoritative
+    statement of when the quota frees up. Otherwise the delay doubles per
+    attempt, floored at the configured inter-request interval and capped so a
+    long night's run cannot stall indefinitely.
+    """
+    if retry_after is not None:
+        delay = retry_after
+    else:
+        delay = _BACKOFF_BASE_SECONDS * (2 ** (attempt - 1))
+    return min(max(delay, min_interval), _MAX_BACKOFF_SECONDS)
+
+
+def _min_request_interval_seconds(rate_limit_per_hour: int) -> float:
+    """Convert an hourly request quota into a minimum inter-request gap.
+
+    Raises:
+        ValueError: If the quota is not a positive integer. Config validation
+            already guarantees this for values loaded through ``config.py``;
+            the check catches a caller passing a literal.
+    """
+    if isinstance(rate_limit_per_hour, bool) or not isinstance(
+        rate_limit_per_hour, int
+    ):
+        raise ValueError(
+            f"rate_limit_per_hour must be an integer, got {rate_limit_per_hour!r}"
+        )
+    if rate_limit_per_hour <= 0:
+        raise ValueError(
+            f"rate_limit_per_hour must be positive, got {rate_limit_per_hour!r}"
+        )
+    return _SECONDS_PER_HOUR / rate_limit_per_hour
+
+
+def _is_already_downloaded(scene: dict, dest_dir: Path) -> bool:
+    """Report whether a scene is already on disk, tolerating a malformed scene.
+
+    Used only for logging and pacing; ``download_scene`` performs the
+    authoritative check and validates the scene properly.
+    """
+    if not isinstance(scene.get("name"), str):
+        return False
+    path = scene_path(scene, dest_dir)
+    return path.exists() and path.stat().st_size > 0
+
+
+def _validate_scene(scene: dict) -> None:
+    """Assert a scene carries every key of the ``scene`` data contract.
+
+    Raises:
+        ValueError: Naming the missing or empty keys.
+    """
+    if not isinstance(scene, dict):
+        raise ValueError(f"scene must be a dict, got {type(scene).__name__}")
+    bad = [
+        key
+        for key in _SCENE_KEYS
+        if not isinstance(scene.get(key), str) or not scene[key]
+    ]
+    if bad:
+        raise ValueError(
+            f"scene is missing or has empty required key(s): {', '.join(bad)}"
+        )
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Parse a ``Retry-After`` header expressed in seconds.
+
+    The HTTP-date form is deliberately not supported: CDSE sends the delta form,
+    and an unparseable value simply falls back to exponential backoff.
+    """
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _parse_content_length(value: str | None) -> int | None:
+    """Parse a ``Content-Length`` header, returning None when absent or invalid.
+
+    A chunked response has no ``Content-Length``; that is not an error, it just
+    means the byte-count check cannot run.
+    """
+    if value is None:
+        return None
+    try:
+        length = int(value)
+    except ValueError:
+        return None
+    return length if length >= 0 else None
+
+
+def _parse_date(
+    value: str, label: str, error: type[Exception] = ValueError
+) -> datetime:
+    """Parse a ``YYYY-MM-DD`` date string.
+
+    Raises:
+        The exception type given by ``error``: ``ValueError`` for caller input,
+        ``RuntimeError`` for a value that came back from CDSE.
+    """
+    if not isinstance(value, str):
+        raise error(f"{label} must be a 'YYYY-MM-DD' string, got {value!r}")
+    try:
+        return datetime.strptime(value, _DATE_FORMAT)
+    except ValueError as exc:
+        raise error(f"{label} must be a 'YYYY-MM-DD' date, got {value!r}") from exc

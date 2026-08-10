@@ -19,6 +19,7 @@ VALID_MODEL_PARAMS: dict[str, Any] = {
     "golden_week_window_days": 4,
     "may_day_window_days": 3,
     "min_wind_correction_pass_fraction": 0.75,
+    "min_wind_correction_observations": 30,
     "test_start_date": "2023-01-01",
     "lag_days": [7, 14, 28],
     "rolling_mean_days": [7, 28],
@@ -28,6 +29,7 @@ VALID_MODEL_PARAMS: dict[str, Any] = {
     "pmi_significance_threshold": 0.05,
     "pmi_preferred_significance": 0.01,
     "cdse_rate_limit_per_hour": 100,
+    "acquisition_start_date": "2019-01-01",
 }
 
 VALID_ROI: dict[str, Any] = {

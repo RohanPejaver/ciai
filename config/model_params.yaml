@@ -20,6 +20,7 @@ lny_window_days: 8                   # ADR-05
 golden_week_window_days: 4           # ADR-05
 may_day_window_days: 3               # ADR-05
 min_wind_correction_pass_fraction: 0.75   # implementation_roadmap.md Phase 2 gate
+min_wind_correction_observations: 30  # ADR-24 — min paired points before an ROI's OLS fit is trusted
 test_start_date: "2023-01-01"        # ADR-12 context
 lag_days: [7, 14, 28]                # model.py build_features
 rolling_mean_days: [7, 28]           # model.py build_features
@@ -29,3 +30,4 @@ pmi_max_lag_months: 3                # validation.py
 pmi_significance_threshold: 0.05     # ADR-13
 pmi_preferred_significance: 0.01     # ADR-13
 cdse_rate_limit_per_hour: 100        # acquisition.py backoff pacing — external fact, may change
+acquisition_start_date: "2019-01-01"  # implementation_roadmap.md Phase 1 coverage floor
