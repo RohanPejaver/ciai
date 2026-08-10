@@ -5,7 +5,9 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-09. **Branch:** `main`. **Suite at write time:** 315 passed.
+> **Written:** 2026-08-09. **Branch:** `phase-1-2-implementation` @ `f3b0e2d`
+> (branched from `main`, not merged, not pushed — see § 6).
+> **Suite at write time:** 315 passed.
 
 ---
 
@@ -336,9 +338,13 @@ Performance/resource:       VERIFIED (partial) — 543 MB/scene mean; 81 scenes
 
 ## 6. Repository State
 
-- **Branch:** `main`. Prior HEAD `316e00e`. A commit was made at the end of this
-  session containing all of the below.
-- **Uncommitted changes at write time:** ~34 paths (now committed).
+- **Branch:** `phase-1-2-implementation`, branched from `main` at `316e00e`.
+  **Not merged to `main` and not pushed.** To merge when you're ready:
+  `git checkout main && git merge phase-1-2-implementation`
+- **HEAD:** `f3b0e2d` — "feat(pipeline): implement Phase 1 acquisition/raster
+  and Phase 2 signal chain" (35 files).
+- **Working tree:** clean at handoff time. `data/` is gitignored and was not
+  committed; `.env` was not committed.
 - **Newly created this session:** `docs/HANDOFF.md`.
 - **Created in recent sessions, still central:** `src/acquisition.py`,
   `src/raster.py`, `src/signal.py`, `src/correction.py`, `src/calendar_utils.py`,
