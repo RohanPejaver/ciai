@@ -29,6 +29,7 @@ from src.model import (
     compute_shap,
     count_scored_rows,
     evaluate_directional_accuracy,
+    load_model,
     save_model,
     train_test_split_temporal,
     train_xgboost,
@@ -450,3 +451,18 @@ def test_saved_model_round_trips_and_leaves_no_temp_file(tmp_path: Path) -> None
     with dest.open("rb") as handle:
         reloaded = pickle.load(handle)
     np.testing.assert_allclose(reloaded.predict(X_test), model.predict(X_test))
+
+
+def test_load_model_round_trips_what_save_model_wrote(tmp_path: Path) -> None:
+    X_train, X_test, y_train, _ = train_test_split_temporal(_trainable(), "2020-03-01")
+    model = train_xgboost(X_train, y_train, XGB_PARAMS)
+    dest = tmp_path / "xgb_t3.pkl"
+    save_model(model, dest)
+    np.testing.assert_allclose(load_model(dest).predict(X_test), model.predict(X_test))
+
+
+def test_loading_an_absent_model_points_at_the_notebook_that_makes_it(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(FileNotFoundError, match="03_ml_forecasting"):
+        load_model(tmp_path / "absent.pkl")

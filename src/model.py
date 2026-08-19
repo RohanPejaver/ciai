@@ -527,6 +527,38 @@ def save_model(model: xgb.XGBRegressor, path: Path) -> None:
         partial.unlink(missing_ok=True)
 
 
+def load_model(path: Path) -> xgb.XGBRegressor:
+    """Read back a regressor written by :func:`save_model`.
+
+    The counterpart to :func:`save_model`, added for the same reason: the
+    dashboard notebook explains a model it did not train, and without this it
+    would have to retrain one — duplicating Phase 3 inside Phase 5, where the
+    two copies could silently diverge.
+
+    ``pickle.load`` executes whatever the file tells it to, so this is for
+    artifacts this pipeline wrote into ``outputs/models/`` and nothing else.
+    Never point it at a downloaded or user-supplied file.
+
+    Args:
+        path: A ``.pkl`` previously written by :func:`save_model`.
+
+    Returns:
+        The fitted regressor.
+
+    Raises:
+        FileNotFoundError: If the artifact is absent, naming the notebook that
+            produces it.
+    """
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Model artifact not found: {path}. Run notebooks/03_ml_forecasting.ipynb "
+            "to train and save it."
+        )
+    with path.open("rb") as handle:
+        model: xgb.XGBRegressor = pickle.load(handle)
+    return model
+
+
 def _aggregate_anomaly_per_date(anomaly_df: pd.DataFrame) -> pd.DataFrame:
     """Reduce the per-ROI table to one wind and holiday value per date."""
     frame = anomaly_df.copy()
