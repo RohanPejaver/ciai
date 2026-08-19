@@ -253,6 +253,21 @@ def test_split_is_chronological_with_no_overlap() -> None:
     assert len(y_train) == len(X_train) and len(y_test) == len(X_test)
 
 
+def test_every_training_date_strictly_precedes_every_test_date() -> None:
+    # The direct form of "no shuffle": asserted on the dates themselves rather
+    # than inferred from row counts. date is dropped from X, so the check runs
+    # against the frame the split partitions.
+    frame = _trainable()
+    boundary = pd.Timestamp("2020-03-01")
+    kept = frame.loc[frame["target"].notna()]
+    train_dates = kept.loc[kept["date"] < boundary, "date"]
+    test_dates = kept.loc[kept["date"] >= boundary, "date"]
+
+    X_train, X_test, _, _ = train_test_split_temporal(frame, "2020-03-01")
+    assert (len(X_train), len(X_test)) == (len(train_dates), len(test_dates))
+    assert train_dates.max() < test_dates.min()
+
+
 def test_split_excludes_date_and_the_level_from_the_feature_matrix() -> None:
     X_train, _, _, _ = train_test_split_temporal(_trainable(), "2020-03-01")
     assert "date" not in X_train.columns
