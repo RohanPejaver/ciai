@@ -5,7 +5,8 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-09. **Branch:** `phase-1-2-implementation` @ `f3b0e2d`
+> **Written:** 2026-08-19 (supersedes the 2026-08-09 checkpoint).
+> **Branch:** `phase-1-2-implementation` @ `9cadfeb`
 > (branched from `main`, not merged, not pushed — see § 6).
 > **Suite at write time:** 315 passed.
 
@@ -36,7 +37,9 @@ paper but unproven.
 Status: `VERIFIED`
 Evidence: live tokens obtained repeatedly against the real CDSE Keycloak
 endpoint across sessions, including 3 mid-run re-authentications during the
-2026-08-09 pilot (see `§ 5 Verification Ledger`).
+2026-08-09 pilot (see `§ 5 Verification Ledger`), and again on 2026-08-19 from
+executed cell 4 of `00_setup_and_auth.ipynb` (2,363-char token).
+Roadmap checkbox ticked 2026-08-19 — it had lagged the ledger.
 Reference: `src/auth.py::get_cdse_token`, `tests/test_auth.py`.
 
 **P0-3 — "GEE initialized with project ID"**
@@ -48,18 +51,45 @@ records the pending keep-or-remove decision.
 
 **P0-4 — "CDS API key validated"**
 Status: `VERIFIED`
-Evidence: standalone minimal `cdsapi` request (1 point, 1 hour, 1 variable) on
-2026-08-09 returned HTTP success in 26.6 s with variable `u10`. The ERA5 licence
+Evidence: re-verified 2026-08-19 **from within the notebook** (executed cell 7):
+request `62dc5216-bbea-43d0-999d-a35169f341a6`, status `accepted` → `successful`
+in ~35 s, 24.6 kB netCDF written to `data/raw/_cds_auth_check.nc` (25,171 bytes)
+containing variable `u10`, shape `(1, 2, 2)`, first value `0.3875`. The earlier
+2026-08-09 standalone request (26.6 s) stands as corroboration. The ERA5 licence
 blocker from the prior session is cleared.
+Roadmap checkbox ticked 2026-08-19 — it had lagged the ledger.
 Reference: `src/auth.py::get_cds_client`, `src/correction.py::fetch_era5_wind`.
 
 **P0-5 — "`00_setup_and_auth.ipynb` runs top-to-bottom after credential entry only"**
-Status: `OPEN`
-Evidence: **the notebook has never been executed.** All code cells have
-`execution_count: null`. Every real-data result in this project was produced by
-standalone driver scripts, not by the notebooks.
+Status: `VERIFIED` (local runtime only — **not** Colab; see P0-1)
+Evidence: executed top-to-bottom 2026-08-19 via `nbclient` (kernel `python3`
+from `.venv`, cwd `notebooks/`), 41.6 s wall clock, executed copy saved in
+place. All six completion conditions checked explicitly:
+1. All 7 code cells carry non-null `execution_count` (1–7, in order).
+2. Zero `output_type: error` outputs; `nbclient` ran with `allow_errors=False`,
+   so any raise would have aborted the run.
+3. The CDS cell performed a **real retrieval**, not client construction — see
+   P0-4 above for the request id, queue transitions, and the file it wrote.
+4. The GEE cell printed `GEE_PROJECT not set — skipping (optional, ADR-17).`
+   See the caveat directly below.
+5. No credential value appears anywhere in the saved `.ipynb` — checked by
+   substring-matching every non-empty `.env` value against the whole file
+   (0 hits) and by scanning for JWT-shaped strings (0 hits).
+6. Credential output is names and lengths only: `Loaded 3 credentials:
+   CDSE_USERNAME, CDSE_PASSWORD, CDS_API_KEY` and `CDSE token acquired
+   (2363 chars).`
+**Caveat on condition 4 — read this before trusting it.** The local `.env` has a
+non-empty `GEE_PROJECT`, which would have driven the cell into
+`ee.Authenticate()`'s interactive browser flow. The run therefore set
+`GEE_PROJECT=""` in the kernel's process environment first; `load_dotenv()` does
+not override an already-present key, so the documented ADR-17 / `.env.example`
+default (blank) is what the cell saw. That is the exact condition the DoD item
+names. **The `GEE_PROJECT`-set branch was not exercised and remains unverified.**
+Diff footprint: outputs, `execution_count`, nbformat-4.5 cell `id`s (the file
+had none; `nbformat` adds them on write), and kernel-recorded `language_info`.
+**No cell source and no cell ordering changed** — verified by comparing sources
+cell-by-cell against `HEAD`.
 Reference: `notebooks/00_setup_and_auth.ipynb`.
-Remaining: this is the **NEXT ACTION** — see `§ 3`.
 
 ### Phase 1 — Data Acquisition
 
@@ -132,9 +162,15 @@ Remaining: failure is *simulated*, never observed under a real crash. Marked
 `IMPLEMENTED` rather than `VERIFIED` on that distinction alone.
 
 **P1-8 — "`01_data_acquisition.ipynb` runs top-to-bottom reproducibly"**
-Status: `OPEN`
+Status: `BLOCKED` (was `OPEN`; reclassified 2026-08-19)
 Evidence: **never executed** — all `execution_count: null`. The underlying
 functions are real-data verified; the notebook wiring is not.
+Why `BLOCKED` and not `OPEN`: inspection on 2026-08-19 confirms the notebook is
+not a light wiring check — cell 4 sets `DATE_END = date.today()`, cell 8 queries
+all 4 ROIs across the full window, and cell 10 calls `bulk_download` on the
+result. **Executing this notebook *is* the full acquisition.** It cannot be run
+for P1-8 without also doing P1-3, so it inherits B1's user gate.
+See also **B2** in `§ 4` — the `bulk_download` call passes no `token_provider`.
 Reference: `notebooks/01_data_acquisition.ipynb`.
 
 ### Phase 2 — Signal Engineering (context only; gate not yet assessed)
@@ -149,7 +185,42 @@ gate is not formally satisfied. Phase 2 DoD is otherwise unassessed.
 
 ---
 
-## 2. Session Changelog (2026-08-09)
+## 2. Session Changelog
+
+### Session 2026-08-19 (this checkpoint)
+
+Scope was deliberately narrow: execute `00_setup_and_auth.ipynb` and close P0-5.
+No `src/` code was written, read broadly, or refactored.
+
+| Path | Substantive change |
+|---|---|
+| `notebooks/00_setup_and_auth.ipynb` | **Executed and saved.** Outputs + `execution_count` + nbformat cell ids + `language_info`. No source change. |
+| `docs/implementation_roadmap.md` | Phase 0: ticked P0-2, P0-4, P0-5. P0-1 left unticked. |
+| `docs/HANDOFF.md` | Rewritten to this state. |
+
+Commands actually run:
+
+```text
+git status                                  clean at start
+pytest -q                                   315 passed (before and after)
+pip install nbclient ipykernel              into .venv only — see § 6
+nbclient execute 00_setup_and_auth.ipynb    7/7 cells, 41.6 s, no errors
+secret scan of the saved .ipynb             0 hits
+netCDF4 read of _cds_auth_check.nc          u10 present, shape (1, 2, 2)
+```
+
+Not run: the full acquisition; `01`/`02` notebooks; any Colab session.
+
+Decisions made this session:
+
+| Decision | Authority | Status |
+|---|---|---|
+| P0-5 closes on local execution; Colab (P0-1) stays open and separate. | `docs/implementation_roadmap.md` (they are two distinct items) | Finalized |
+| Notebook executed with `GEE_PROJECT` blanked, matching `.env.example` and ADR-17. | ADR-17 | Finalized |
+| P1-8 reclassified `OPEN` → `BLOCKED`: running notebook `01` *is* the full acquisition. | Notebook `01` cells 4/8/10 | Finalized |
+| Roadmap checkboxes for P0-2 / P0-4 ticked to match the ledger. | § 5 + this session's live calls | Finalized |
+
+### Session 2026-08-09 (prior)
 
 ### Files created
 | Path | Purpose |
@@ -208,37 +279,34 @@ Not run: any notebook; any Colab session; the full acquisition.
 
 ## 3. Exact Continuation Point
 
+Phase 0 has exactly one item left, and it needs a runtime this project has never
+used. Everything after it is behind the user's acquisition decision.
+
 ```text
-NEXT ACTION:
-Execute notebooks/00_setup_and_auth.ipynb top-to-bottom and save the executed
-copy, closing Phase 0 DoD item P0-5.
+NEXT ACTION (recommended):
+Close P0-1 — install from requirements.lock in a real Google Colab session and
+run the suite there. This is the last open Phase 0 item, and ADR-07 makes Colab
+the primary runtime, so it has never actually been exercised.
 
 Read first:
 - docs/implementation_roadmap.md § Phase 0
-- docs/architecture_decisions.md § ADR-17 (GEE cell is optional and must be
-  skippable when GEE_PROJECT is unset)
-- docs/configuration.md § Credentials
-
-Relevant implementation:
-- notebooks/00_setup_and_auth.ipynb
-- src/auth.py::load_env, ::get_cdse_token, ::get_cds_client
-- src/config.py::load_model_params, ::load_rois
+- docs/architecture_decisions.md § ADR-22 (lockfile), § ADR-07 (Colab)
+- docs/project_overview.md § Local Setup
 
 Completion condition:
-Every code cell has a non-null execution_count, no cell raised, the CDS cell
-performed a real retrieval (not just client construction), and the GEE cell
-printed its skip message rather than erroring. Then flip P0-5 in
-docs/implementation_roadmap.md and update this file.
+A fresh Colab session installs from requirements.lock with no error and runs
+pytest -q green. Note the lock is --universal with platform markers, so
+Colab/Linux resolution is covered on paper but has never been proven.
+
+Caveat: this needs a human in a browser. It is not executable headlessly from
+this repo, so it may be a user task rather than an agent task.
 ```
 
-Why this and not the full acquisition: `implementation_roadmap.md` orders Phase 0
-before Phase 1, Phase 0 has two open items, and this is the one executable
-without a pending user decision. The full acquisition (P1-3) is gated on the
-user's explicit go-ahead — see `§ 4 Blocking`.
+If the user authorizes the full acquisition instead, that is `§ 4 B1`, and
+**B2 must be resolved before the run starts**, not during it.
 
-Before saving the executed notebook, confirm no cell output contains a secret.
-The notebook is written to print credential *names* and token *lengths* only,
-never values — verify that held.
+Do **not** execute `notebooks/01_data_acquisition.ipynb` to close P1-8. It is
+not a wiring check; it is the acquisition itself. See P1-8 in `§ 1`.
 
 ---
 
@@ -255,12 +323,23 @@ token covers ~17 scenes; without it the run aborts 12–15 times), and expect
 **~43+ hours**, not 20, for 4 ROIs across 2019–present at 36 s/scene pacing.
 Reference: `docs/architecture_decisions.md` § ADR-27; `§ 5` below.
 
+**B2 — Notebook `01` calls `bulk_download` without a `token_provider`.**
+Found by inspection 2026-08-19, not yet acted on. ADR-27 added the re-auth path
+and § 4 B1 makes passing it a *condition* of the GO recommendation, but
+`notebooks/01_data_acquisition.ipynb` cell 10 still calls:
+`bulk_download(scenes, RAW_DIR, token, rate_limit_per_hour=...)` — positional
+token, no provider. A CDSE token covers roughly 17 scenes; a 200+-scene run
+would abort 12–15 times. **Fix the cell before any full run**, passing a closure
+over `auth.get_cdse_token`. Nothing is broken today because the notebook has
+never been run.
+Reference: `docs/architecture_decisions.md` § ADR-27; `src/acquisition.py::bulk_download`.
+
 ### Non-blocking
 
 **N1 — CI drift gate fires on upstream releases, not just our changes.**
 It compares the lock against a *fresh resolution*, so any transitive dependency
-publishing a new version turns CI red. It did exactly that this session
-(`setuptools` 83→84). Erodes the signal it exists to provide.
+publishing a new version turns CI red. It did exactly that in the 2026-08-09
+session (`setuptools` 83→84). Erodes the signal it exists to provide.
 To resolve: redesign the gate to check the lock *satisfies* `pyproject.toml`
 rather than *equals* a fresh resolve. Not attempted — it is a design change.
 Reference: `.github/workflows/ci.yml`, `docs/architecture_decisions.md` § ADR-22.
@@ -293,8 +372,11 @@ does not exist yet.
 ### Verification pending
 
 - **Atomic parquet writes** (P1-7) — simulated, never observed under a real crash.
-- **All three notebooks** — wired, never executed.
+- **Notebooks `01` and `02`** — wired, never executed. `00` is now executed and
+  verified (P0-5); `01` is gated on B1 because running it *is* the acquisition.
 - **Colab environment** — never used, despite being the ADR-07 primary runtime.
+  P0-5 was closed on a **local** kernel; that says nothing about P0-1.
+- **The `GEE_PROJECT`-set branch of notebook `00`** — only the skip path ran.
 - **Phase 2 gates** — COVID-drop visibility, LNY drop in every year, and the
   `low_coverage` fraction all require full-coverage data. The wind gate measured
   4/4 on pilot data but is not formally satisfied.
@@ -307,15 +389,25 @@ does not exist yet.
 
 ## 5. Verification Ledger
 
-All entries are session 2026-08-09 unless noted.
+All entries are session 2026-08-09 unless marked 2026-08-19.
 
 ```text
 Unit tests:                 VERIFIED — 315 passed (pytest -q), Black clean.
+                            Re-run 2026-08-19: still 315 passed.
+Notebook execution:         VERIFIED (00 only, 2026-08-19) — 7/7 code cells,
+                            41.6 s, zero errors, allow_errors=False, local
+                            kernel. NOT Colab. 01 and 02 still unexecuted.
 Integration tests:          NOT VERIFIED — no test exercises >1 module together.
                             Cross-module behavior was checked only by ad-hoc
                             driver scripts, which are not in the repo.
 External API auth:          VERIFIED — CDSE token live (incl. 3 mid-run
                             re-auths); CDS/ERA5 live (minimal request, 26.6 s).
+                            Re-confirmed 2026-08-19 from inside notebook 00:
+                            CDSE token 2,363 chars; CDS request
+                            62dc5216-…-a35169f341a6 accepted → successful,
+                            u10 netCDF written and read back.
+Secret hygiene:             VERIFIED (2026-08-19) — no .env value and no
+                            JWT-shaped string appears in the saved notebook.
 Real data retrieval:        VERIFIED — 81/81 pilot scenes, 0 failures, ~49 GB.
                             src/acquisition.py.
 Real data processing:       VERIFIED — 87 scenes → no2_daily.parquet (4,536
@@ -341,11 +433,15 @@ Performance/resource:       VERIFIED (partial) — 543 MB/scene mean; 81 scenes
 - **Branch:** `phase-1-2-implementation`, branched from `main` at `316e00e`.
   **Not merged to `main` and not pushed.** To merge when you're ready:
   `git checkout main && git merge phase-1-2-implementation`
-- **HEAD:** `f3b0e2d` — "feat(pipeline): implement Phase 1 acquisition/raster
-  and Phase 2 signal chain" (35 files).
-- **Working tree:** clean at handoff time. `data/` is gitignored and was not
+- **HEAD:** `9cadfeb` — "docs(handoff): correct branch reference to match
+  committed state", on top of `f3b0e2d` (the Phase 1/2 implementation, 35 files).
+- **Working tree:** at handoff time, modified and **uncommitted**:
+  `notebooks/00_setup_and_auth.ipynb` (executed), `docs/implementation_roadmap.md`,
+  `docs/HANDOFF.md`. Nothing else. `data/` is gitignored and was not
   committed; `.env` was not committed.
-- **Newly created this session:** `docs/HANDOFF.md`.
+- **Newly created 2026-08-19:** nothing tracked. `data/raw/_cds_auth_check.nc`
+  (25 kB) is written by notebook cell 7 on every run; it is gitignored and
+  harmless — no module globs `data/raw/`, scenes are addressed by explicit path.
 - **Created in recent sessions, still central:** `src/acquisition.py`,
   `src/raster.py`, `src/signal.py`, `src/correction.py`, `src/calendar_utils.py`,
   `src/io_utils.py`, their tests, `notebooks/01`–`02`, `scripts/`,
@@ -356,7 +452,14 @@ Performance/resource:       VERIFIED (partial) — 543 MB/scene mean; 81 scenes
   `data/processed/*.parquet` (regenerate via the pipeline, never by hand).
   All of `data/` is gitignored.
 - **Environment assumptions:** Python **3.12** (`/opt/homebrew/bin/python3.12`),
-  `.venv` installed from `requirements.lock` — install from the lock, not from
+  `.venv` installed from `requirements.lock`. **2026-08-19: `nbclient` and
+  `ipykernel` were added to `.venv` to execute notebooks.** They are *not* in
+  `pyproject.toml` or `requirements.lock` and were deliberately left out — a
+  `pip install --dry-run` confirmed they add only new packages and upgrade
+  nothing already pinned, so the pipeline pins are untouched. A fresh clone
+  needs `pip install nbclient ipykernel` before it can execute a notebook. If
+  notebook execution should be a first-class dev workflow, they belong in the
+  `dev` extra — that is a dependency change and was not made unilaterally — install from the lock, not from
   `pyproject.toml`, which re-resolves and defeats the pin. Setup steps:
   `docs/project_overview.md` § Local Setup.
 - **Credentials:** required variables and the optional one are documented in
@@ -413,6 +516,9 @@ Live re-verification of the CDSE findings: `scripts/verify_live_cdse.py`
 9. Run the verification the relevant DoD item actually demands.
 10. Rewrite this file at the end of your session with the new state. It is
     ephemeral — replace it, do not append to it.
+
+**Do not execute `notebooks/01_data_acquisition.ipynb`.** Running it is the full
+acquisition, not a notebook smoke test — see P1-8 and B2.
 
 **Do not start the full acquisition without the user asking.** It is a ~43-hour,
 200+-scene job. The recommendation is GO and the technical gates are cleared, but

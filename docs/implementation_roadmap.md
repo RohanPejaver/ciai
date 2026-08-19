@@ -20,10 +20,10 @@ A phase is done when **all** items are checked. Rationale for each gate's specif
 
 ## Phase 0 — Setup
 - [ ] All libraries install without error in a fresh Colab session
-- [ ] CDSE bearer token returned successfully
+- [x] CDSE bearer token returned successfully
 - [x] ~~GEE initialized with project ID~~ — dropped as a gate; GEE is optional (ADR-17)
-- [ ] CDS API key validated
-- [ ] `00_setup_and_auth.ipynb` runs top-to-bottom after credential entry only
+- [x] CDS API key validated
+- [x] `00_setup_and_auth.ipynb` runs top-to-bottom after credential entry only
 
 ## Phase 1 — Data Acquisition
 - [ ] `data/processed/no2_daily.parquet` exists with schema: `date, roi_id, no2_mean, no2_pixel_count, qa_pass_rate, gap` (see [data_pipeline.md](data_pipeline.md))
