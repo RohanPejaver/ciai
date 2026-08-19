@@ -6,10 +6,10 @@
 > the ADR wins — and the contradiction is a bug in this file.
 >
 > **Written:** 2026-08-19 (supersedes the earlier 2026-08-19 checkpoint).
-> **Branch:** `phase-3-5-implementation` @ `53eb5b8`
+> **Branch:** `phase-3-5-implementation` @ `2b8222d`
 > (branched from `phase-1-2-implementation` @ `9cadfeb`; neither is merged to
 > `main` and neither is pushed — see § 6).
-> **Suite at write time:** 432 passed, Black clean.
+> **Suite at write time:** 433 passed, Black clean.
 
 ---
 
@@ -190,6 +190,7 @@ Four commits on `phase-3-5-implementation`:
 | `3b1e07d` | `feat(model,validation,viz)` — the three modules, their tests, the ADR-31 config keys, the ADR-29 schema change. |
 | `b33f2be` | `feat(notebooks)` — notebooks `03`, `04`, `05`; `model.load_model`. |
 | `53eb5b8` | `docs` — ADR-29…ADR-34 and every document update they force. |
+| `0f34526`, `2b8222d` | This handoff; a direct assertion that train dates precede test dates. |
 
 ### Files created
 
@@ -198,7 +199,7 @@ Four commits on `phase-3-5-implementation`:
 | `src/model.py` | Features, target, temporal split, training, directional evaluation, SHAP, save/load. |
 | `src/validation.py` | PMI ingest, monthly aggregation, cross-correlation, lead-lag, ADR-13 summary. |
 | `src/viz.py` | Three figure factories plus the self-contained dashboard writer. |
-| `tests/test_model.py` | 54 tests. |
+| `tests/test_model.py` | 55 tests. |
 | `tests/test_validation.py` | 28 tests. |
 | `tests/test_viz.py` | 24 tests. |
 | `notebooks/03_ml_forecasting.ipynb` | Phase 3 — unexecuted. |
@@ -404,8 +405,8 @@ fresh macOS clone will need `brew install libomp`; consider noting it in
 Entries are session 2026-08-19 (Phases 3–5) unless marked otherwise.
 
 ```text
-Unit tests:                 VERIFIED — 432 passed (pytest -q), Black clean
-                            across 26 files. Up from 315: +54 test_model,
+Unit tests:                 VERIFIED — 433 passed (pytest -q), Black clean
+                            across 26 files. Up from 315: +55 test_model,
                             +28 test_validation, +24 test_viz, +11 test_config.
 Type checking:              VERIFIED (scope-limited) — mypy src/ reports 17
                             errors, every one import-untyped. Zero real type
