@@ -37,6 +37,9 @@ ANOMALY_DAILY_COLUMNS = (
     "roi_id",
     "anomaly_score",
     "wind_corrected_anomaly",
+    # Persisted, not just intermediate: model.build_features needs a wind
+    # feature and this is its only source in the pipeline (ADR-29).
+    "wind_speed_ms",
     "holiday_flag",
     "qa_pass_rate",
     "low_confidence_baseline",
@@ -371,6 +374,10 @@ def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
 
 def save_anomaly_daily(df: pd.DataFrame, path: Path | None = None) -> None:
     """Validate the per-ROI schema, then save atomically (ADR-11).
+
+    ``wind_speed_ms`` is part of the schema (ADR-29). It is already present in
+    ``correction.apply_wind_correction``'s output; persisting it is what gives
+    ``model.build_features`` a wind feature to read.
 
     Args:
         df: Frame carrying every column in :data:`ANOMALY_DAILY_COLUMNS`.

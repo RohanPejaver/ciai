@@ -1,0 +1,452 @@
+"""Tests for src/model.py.
+
+No real CIAI data and no downloads: every fixture is a short synthetic series
+built here, small enough that lag and rolling values can be checked against
+numbers worked out by hand (testing_strategy.md).
+
+The XGBoost tests train genuinely rather than stubbing the estimator — the fits
+are a handful of trees on a few dozen rows, and a stub would verify only that
+this module calls a mock, which is the one thing that cannot break.
+"""
+
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.model import (
+    RANDOM_BASELINE_ACCURACY,
+    ModelError,
+    build_features,
+    build_target,
+    compare_baselines,
+    compute_binomial_significance,
+    compute_persistence_baseline,
+    compute_shap,
+    count_scored_rows,
+    evaluate_directional_accuracy,
+    save_model,
+    train_test_split_temporal,
+    train_xgboost,
+)
+
+# Small enough to hand-compute; the shipped (7, 14, 28) windows would need a
+# fixture longer than any assertion could be read against.
+LAGS = (1, 2)
+ROLLS = (2,)
+
+XGB_PARAMS = {"n_estimators": 5, "max_depth": 2, "random_state": 42}
+
+
+def _ciai(
+    scores: list[float],
+    *,
+    start: str = "2020-01-01",
+    low_coverage: list[bool] | None = None,
+) -> pd.DataFrame:
+    dates = pd.date_range(start, periods=len(scores), freq="D")
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "ciai_score": scores,
+            "roi_count": [4] * len(scores),
+            "low_coverage": (
+                [False] * len(scores) if low_coverage is None else low_coverage
+            ),
+        }
+    )
+
+
+def _anomaly(
+    dates: pd.DatetimeIndex,
+    *,
+    wind: float = 3.0,
+    holiday: bool = False,
+) -> pd.DataFrame:
+    """Two ROIs per date, matching the per-ROI anomaly_daily shape (ADR-29)."""
+    return pd.DataFrame(
+        {
+            "date": np.repeat(dates, 2),
+            "roi_id": ["BTH", "YRD"] * len(dates),
+            "wind_speed_ms": [wind] * (2 * len(dates)),
+            "holiday_flag": [holiday] * (2 * len(dates)),
+        }
+    )
+
+
+def _features(ciai: pd.DataFrame) -> pd.DataFrame:
+    return build_features(
+        ciai,
+        _anomaly(pd.DatetimeIndex(ciai["date"])),
+        lag_days=LAGS,
+        rolling_mean_days=ROLLS,
+    )
+
+
+def _trainable(n: int = 120) -> pd.DataFrame:
+    """A frame long enough to split, train, and explain."""
+    rng = np.random.default_rng(0)
+    frame = _features(_ciai(list(np.cumsum(rng.normal(0, 0.05, n)))))
+    frame["target"] = build_target(frame, horizon_days=3)
+    return frame
+
+
+# --- build_features: the engineered columns ----------------------------------
+
+
+def test_lag_and_rolling_features_match_hand_computed_values() -> None:
+    out = _features(_ciai([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+    # Rows 0-1 lose their lag_2 / roll_2 warm-up and are dropped, never filled.
+    assert out["ciai_score"].tolist() == [3.0, 4.0, 5.0, 6.0]
+    assert out["ciai_lag_1"].tolist() == [2.0, 3.0, 4.0, 5.0]
+    assert out["ciai_lag_2"].tolist() == [1.0, 2.0, 3.0, 4.0]
+    # rolling(2).mean() shifted one day: the window ends the day before.
+    assert out["ciai_roll_2"].tolist() == [1.5, 2.5, 3.5, 4.5]
+
+
+def test_rolling_window_never_includes_its_own_row() -> None:
+    # The shift(1) is the whole point: roll_2 at row t averages t-2 and t-1.
+    out = _features(_ciai([1.0, 2.0, 3.0, 100.0]))
+    last = out.iloc[-1]
+    assert last["ciai_score"] == 100.0
+    assert last["ciai_roll_2"] == pytest.approx(2.5)  # mean(2, 3), not mean(3, 100)
+
+
+def test_low_coverage_dates_are_excluded_from_the_feature_frame() -> None:
+    flags = [False, False, False, True, False, False]
+    out = _features(_ciai([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], low_coverage=flags))
+    assert pd.Timestamp("2020-01-04") not in set(out["date"])
+    assert len(out) == 3
+
+
+def test_low_coverage_removal_does_not_shift_what_a_lag_means() -> None:
+    # Features are computed before the exclusion, so the surviving neighbour's
+    # lag_1 still points at the excluded day's real value, not past it.
+    flags = [False, False, False, True, False, False]
+    out = _features(_ciai([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], low_coverage=flags))
+    row = out.loc[out["date"] == pd.Timestamp("2020-01-05")].iloc[0]
+    assert row["ciai_lag_1"] == 4.0
+
+
+def test_month_encoding_is_continuous_across_the_december_boundary() -> None:
+    out = _features(_ciai([float(i) for i in range(400)], start="2019-06-01"))
+    monthly = (
+        out.assign(month=out["date"].dt.month)
+        .groupby("month")[["month_sin", "month_cos"]]
+        .first()
+    )
+    step = lambda a, b: float(  # noqa: E731 - local, single-expression helper
+        np.hypot(
+            monthly.loc[a, "month_sin"] - monthly.loc[b, "month_sin"],
+            monthly.loc[a, "month_cos"] - monthly.loc[b, "month_cos"],
+        )
+    )
+    # December sits next to January, not eleven units away from it.
+    assert step(12, 1) == pytest.approx(step(1, 2))
+    assert step(12, 1) == pytest.approx(step(6, 7))
+
+
+def test_wind_and_holiday_are_aggregated_from_the_per_roi_table() -> None:
+    ciai = _ciai([1.0, 2.0, 3.0, 4.0])
+    anomaly = _anomaly(pd.DatetimeIndex(ciai["date"]), wind=5.0, holiday=True)
+    # One ROI missing its ERA5 value must not erase the other ROI's reading.
+    anomaly.loc[0, "wind_speed_ms"] = np.nan
+    out = build_features(ciai, anomaly, lag_days=LAGS, rolling_mean_days=ROLLS)
+    assert out["wind_speed"].tolist() == [5.0, 5.0]
+    assert out["holiday_flag"].tolist() == [True, True]
+
+
+def test_feature_frame_keeps_date_and_reindexes_from_zero() -> None:
+    out = _features(_ciai([1.0, 2.0, 3.0, 4.0, 5.0]))
+    assert "date" in out.columns
+    assert out.index.tolist() == list(range(len(out)))
+
+
+@pytest.mark.parametrize(
+    ("frame", "dropped", "expected"),
+    [
+        ("ciai", "ciai_score", "ciai_score"),
+        ("ciai", "low_coverage", "low_coverage"),
+        ("anomaly", "wind_speed_ms", "wind_speed_ms"),
+        ("anomaly", "holiday_flag", "holiday_flag"),
+    ],
+)
+def test_missing_input_column_raises_naming_it(
+    frame: str, dropped: str, expected: str
+) -> None:
+    ciai = _ciai([1.0, 2.0, 3.0, 4.0])
+    anomaly = _anomaly(pd.DatetimeIndex(ciai["date"]))
+    if frame == "ciai":
+        ciai = ciai.drop(columns=[dropped])
+    else:
+        anomaly = anomaly.drop(columns=[dropped])
+    with pytest.raises(ModelError, match=expected):
+        build_features(ciai, anomaly, lag_days=LAGS, rolling_mean_days=ROLLS)
+
+
+def test_duplicate_dates_raise_rather_than_producing_meaningless_lags() -> None:
+    ciai = pd.concat([_ciai([1.0, 2.0, 3.0, 4.0])] * 2, ignore_index=True)
+    with pytest.raises(ModelError, match="duplicate date"):
+        build_features(
+            ciai,
+            _anomaly(pd.DatetimeIndex(ciai["date"].unique())),
+            lag_days=LAGS,
+            rolling_mean_days=ROLLS,
+        )
+
+
+@pytest.mark.parametrize("windows", [(), (0, 7), (-1,), (7, True), 7])
+def test_invalid_window_specification_raises(windows: object) -> None:
+    ciai = _ciai([1.0, 2.0, 3.0, 4.0])
+    with pytest.raises(ValueError):
+        build_features(
+            ciai,
+            _anomaly(pd.DatetimeIndex(ciai["date"])),
+            lag_days=windows,  # type: ignore[arg-type]
+            rolling_mean_days=ROLLS,
+        )
+
+
+# --- build_target: the ADR-32 change target ----------------------------------
+
+
+def test_target_is_exactly_the_h_day_ahead_change_in_level() -> None:
+    frame = _features(_ciai([1.0, 2.0, 4.0, 8.0, 16.0, 32.0]))
+    # Surviving levels are [4, 8, 16, 32].
+    target = build_target(frame, horizon_days=2)
+    assert target.iloc[0] == pytest.approx(16.0 - 4.0)
+    assert target.iloc[1] == pytest.approx(32.0 - 8.0)
+
+
+def test_target_leaves_the_unrealized_tail_as_nan_rather_than_filling_it() -> None:
+    frame = _features(_ciai([1.0, 2.0, 4.0, 8.0, 16.0, 32.0]))
+    target = build_target(frame, horizon_days=2)
+    assert target.iloc[-2:].isna().all()
+    assert target.notna().sum() == len(frame) - 2
+
+
+@pytest.mark.parametrize("horizon", [0, -7, 1.5, True, "7"])
+def test_invalid_horizon_raises(horizon: object) -> None:
+    frame = _features(_ciai([1.0, 2.0, 3.0, 4.0, 5.0]))
+    with pytest.raises(ValueError, match="horizon_days"):
+        build_target(frame, horizon_days=horizon)  # type: ignore[arg-type]
+
+
+# --- train_test_split_temporal ----------------------------------------------
+
+
+def test_split_is_chronological_with_no_overlap() -> None:
+    frame = _trainable()
+    frame_with_date = frame.copy()
+    X_train, X_test, y_train, y_test = train_test_split_temporal(
+        frame_with_date, "2020-03-01"
+    )
+    boundary = pd.Timestamp("2020-03-01")
+    kept = frame.loc[frame["target"].notna()]
+    assert len(X_train) == int((kept["date"] < boundary).sum())
+    assert len(X_test) == int((kept["date"] >= boundary).sum())
+    assert len(y_train) == len(X_train) and len(y_test) == len(X_test)
+
+
+def test_split_excludes_date_and_the_level_from_the_feature_matrix() -> None:
+    X_train, _, _, _ = train_test_split_temporal(_trainable(), "2020-03-01")
+    assert "date" not in X_train.columns
+    assert "target" not in X_train.columns
+    # The level is what the target is built from, not an input (ADR-32).
+    assert "ciai_score" not in X_train.columns
+
+
+def test_rows_without_a_realized_future_never_reach_either_side() -> None:
+    frame = _trainable()
+    X_train, X_test, _, _ = train_test_split_temporal(frame, "2020-03-01")
+    assert len(X_train) + len(X_test) == int(frame["target"].notna().sum())
+
+
+def test_empty_test_set_raises_naming_the_split_date_and_the_data_span() -> None:
+    # The pilot's exact shape: data ends well before test_start_date. This is
+    # the expected outcome on staged data, and it must never pass silently.
+    n = 40
+    frame = _features(_ciai([float(i) for i in range(n)], start="2019-01-29"))
+    frame["target"] = build_target(frame, horizon_days=3)
+    with pytest.raises(ModelError) as excinfo:
+        train_test_split_temporal(frame, "2023-01-01")
+    message = str(excinfo.value)
+    assert "Temporal split at 2023-01-01 leaves the test set empty" in message
+    assert "2019-01-31" in message  # actual span start, after the warm-up
+    assert "do not lower test_start_date" in message
+
+
+def test_empty_train_set_raises_distinctly_from_an_empty_test_set() -> None:
+    frame = _trainable()
+    with pytest.raises(ModelError, match="leaves the train set empty"):
+        train_test_split_temporal(frame, "2019-01-01")
+
+
+def test_split_with_no_defined_target_anywhere_raises() -> None:
+    frame = _trainable()
+    frame["target"] = np.nan
+    with pytest.raises(ModelError, match="no rows with a defined target"):
+        train_test_split_temporal(frame, "2020-03-01")
+
+
+# --- train_xgboost -----------------------------------------------------------
+
+
+def test_training_uses_the_supplied_hyperparameters_verbatim() -> None:
+    # ADR-31: no hyperparameter is set, defaulted, or overridden in src/.
+    X_train, _, y_train, _ = train_test_split_temporal(_trainable(), "2020-03-01")
+    model = train_xgboost(X_train, y_train, XGB_PARAMS)
+    assert model.n_estimators == XGB_PARAMS["n_estimators"]
+    assert model.max_depth == XGB_PARAMS["max_depth"]
+    assert model.random_state == XGB_PARAMS["random_state"]
+
+
+def test_a_trained_model_predicts_one_value_per_test_row() -> None:
+    X_train, X_test, y_train, _ = train_test_split_temporal(_trainable(), "2020-03-01")
+    model = train_xgboost(X_train, y_train, XGB_PARAMS)
+    assert model.predict(X_test).shape == (len(X_test),)
+
+
+# --- directional accuracy ----------------------------------------------------
+
+
+def test_perfectly_aligned_signs_score_one() -> None:
+    y_true = pd.Series([0.5, -0.2, 0.3, -0.9])
+    y_pred = pd.Series([9.0, -0.1, 0.001, -4.0])
+    assert evaluate_directional_accuracy(y_true, y_pred) == 1.0
+
+
+def test_perfectly_opposed_signs_score_zero() -> None:
+    y_true = pd.Series([0.5, -0.2, 0.3])
+    y_pred = pd.Series([-1.0, 0.4, -0.7])
+    assert evaluate_directional_accuracy(y_true, y_pred) == 0.0
+
+
+def test_zero_change_rows_leave_the_denominator_entirely() -> None:
+    # A zero change has no direction, so it is neither a hit nor a miss —
+    # scoring it either way would need an arbitrary tie-break (ADR-32).
+    y_true = pd.Series([0.5, 0.0, 0.0, -0.2])
+    y_pred = pd.Series([1.0, 1.0, -1.0, -1.0])
+    assert count_scored_rows(y_true, y_pred) == 2
+    assert evaluate_directional_accuracy(y_true, y_pred) == 1.0
+
+
+def test_nan_rows_on_either_side_leave_the_denominator() -> None:
+    y_true = pd.Series([0.5, np.nan, 0.3, -0.2])
+    y_pred = pd.Series([1.0, 1.0, np.nan, -1.0])
+    assert count_scored_rows(y_true, y_pred) == 2
+    assert evaluate_directional_accuracy(y_true, y_pred) == 1.0
+
+
+def test_a_prediction_of_exactly_zero_scores_as_a_miss() -> None:
+    # The model was asked for a direction and declined to give one.
+    y_true = pd.Series([0.5, -0.5])
+    y_pred = pd.Series([0.0, -1.0])
+    assert evaluate_directional_accuracy(y_true, y_pred) == 0.5
+
+
+def test_an_empty_evaluation_raises_rather_than_reporting_zero() -> None:
+    # A silent 0.0 would read as a catastrophic model, not an absent one.
+    with pytest.raises(ModelError, match="undefined, not zero"):
+        evaluate_directional_accuracy(pd.Series([0.0, 0.0]), pd.Series([1.0, 1.0]))
+
+
+# --- baselines ---------------------------------------------------------------
+
+
+def test_persistence_is_exactly_a_one_step_shift() -> None:
+    y_true = pd.Series([0.1, -0.2, 0.3, -0.4])
+    baseline = compute_persistence_baseline(y_true)
+    assert baseline.isna().iloc[0]
+    assert baseline.iloc[1:].tolist() == [0.1, -0.2, 0.3]
+
+
+def test_all_three_baselines_are_scored_on_one_identical_row_set() -> None:
+    # Persistence loses its leading row; scoring the model over a row
+    # persistence cannot reach would flatter it by exactly that row.
+    y_true = pd.Series([0.5, -0.5, 0.5, -0.5, 0.5])
+    persistence = compute_persistence_baseline(y_true)
+    model = pd.Series([1.0, 1.0, 1.0, 1.0, 1.0])
+    result = compare_baselines(y_true, model, persistence)
+
+    scorable = y_true.iloc[1:]  # row 0 has no persistence prediction
+    assert result["model_accuracy"] == pytest.approx(
+        evaluate_directional_accuracy(scorable, model.iloc[1:])
+    )
+    assert result["persistence_accuracy"] == pytest.approx(
+        evaluate_directional_accuracy(scorable, persistence.iloc[1:])
+    )
+    assert result["random_baseline_accuracy"] == RANDOM_BASELINE_ACCURACY
+
+
+def test_compare_baselines_returns_the_three_adr_12_keys() -> None:
+    y_true = pd.Series([0.5, -0.5, 0.5, -0.5])
+    result = compare_baselines(
+        y_true, pd.Series([1.0] * 4), compute_persistence_baseline(y_true)
+    )
+    assert set(result) == {
+        "model_accuracy",
+        "random_baseline_accuracy",
+        "persistence_accuracy",
+    }
+
+
+def test_compare_baselines_raises_when_nothing_is_jointly_scorable() -> None:
+    y_true = pd.Series([0.0, 0.0, 0.0])
+    with pytest.raises(ModelError, match="scorable by all three"):
+        compare_baselines(y_true, pd.Series([1.0] * 3), pd.Series([1.0] * 3))
+
+
+# --- binomial significance ---------------------------------------------------
+
+
+def test_binomial_p_value_matches_a_hand_derived_case() -> None:
+    # Ten of ten correct against a fair coin is exactly 0.5**10.
+    assert compute_binomial_significance(1.0, 10) == pytest.approx(0.5**10)
+
+
+def test_binomial_p_value_moves_when_n_moves_at_fixed_accuracy() -> None:
+    # The executable form of ADR-12's "N must never be hardcoded": the same
+    # accuracy is decisive on a long test set and meaningless on a short one.
+    small = compute_binomial_significance(0.6, 20)
+    large = compute_binomial_significance(0.6, 400)
+    assert large < small
+    assert small > 0.1 and large < 0.001
+
+
+@pytest.mark.parametrize(
+    ("accuracy", "n"),
+    [(0.6, 0), (0.6, -5), (0.6, 2.5), (0.6, True), (1.5, 10), (-0.1, 10)],
+)
+def test_invalid_significance_arguments_raise(accuracy: float, n: object) -> None:
+    with pytest.raises(ValueError):
+        compute_binomial_significance(accuracy, n)  # type: ignore[arg-type]
+
+
+# --- SHAP and persistence to disk --------------------------------------------
+
+
+def test_shap_explanation_carries_the_training_feature_names() -> None:
+    X_train, X_test, y_train, _ = train_test_split_temporal(_trainable(), "2020-03-01")
+    model = train_xgboost(X_train, y_train, XGB_PARAMS)
+    explanation = compute_shap(model, X_test)
+    assert list(explanation.feature_names) == list(X_test.columns)
+    assert explanation.values.shape == (len(X_test), X_test.shape[1])
+
+
+def test_saved_model_round_trips_and_leaves_no_temp_file(tmp_path: Path) -> None:
+    X_train, X_test, y_train, _ = train_test_split_temporal(_trainable(), "2020-03-01")
+    model = train_xgboost(X_train, y_train, XGB_PARAMS)
+    dest = tmp_path / "models" / "xgb_t3.pkl"
+
+    save_model(model, dest)
+
+    assert dest.exists()
+    assert list(tmp_path.rglob("*.tmp")) == []
+    with dest.open("rb") as handle:
+        reloaded = pickle.load(handle)
+    np.testing.assert_allclose(reloaded.predict(X_test), model.predict(X_test))

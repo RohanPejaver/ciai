@@ -8,9 +8,11 @@ ADR-14 for why this module exists and why it does not expose a singleton.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import yaml
@@ -105,8 +107,9 @@ class ModelParams:
 
     Field names and the YAML key set must match exactly; a missing or unknown
     key is a :class:`ConfigError` rather than a silently applied default
-    (ADR-14). List-valued keys are stored as tuples, because a frozen
-    dataclass holding a list is only shallowly immutable.
+    (ADR-14). List-valued keys are stored as tuples and the mapping-valued
+    ``xgboost_params`` as a :class:`~types.MappingProxyType`, because a frozen
+    dataclass holding a list or a dict is only shallowly immutable (ADR-31).
 
     Rationale for each value lives in the ADR named beside it in the YAML.
     """
@@ -123,6 +126,8 @@ class ModelParams:
     test_start_date: str
     lag_days: tuple[int, ...]
     rolling_mean_days: tuple[int, ...]
+    forecast_horizon_days: tuple[int, ...]
+    xgboost_params: Mapping[str, Any]
     min_directional_accuracy: float
     binomial_significance_threshold: float
     pmi_max_lag_months: int
@@ -158,8 +163,11 @@ _POSITIVE_INT_KEYS = frozenset(
         "min_wind_correction_observations",
     }
 )
-_POSITIVE_INT_LIST_KEYS = frozenset({"lag_days", "rolling_mean_days"})
+_POSITIVE_INT_LIST_KEYS = frozenset(
+    {"lag_days", "rolling_mean_days", "forecast_horizon_days"}
+)
 _DATE_KEYS = frozenset({"test_start_date", "acquisition_start_date"})
+_MAPPING_KEYS = frozenset({"xgboost_params"})
 
 
 def load_model_params(path: Path | None = None) -> ModelParams:
@@ -294,6 +302,8 @@ def _validate_model_params(raw: dict[str, Any], source: Path) -> dict[str, Any]:
             validated[key] = _require_positive_int_tuple(value, key, source)
         elif key in _DATE_KEYS:
             validated[key] = _require_date_string(value, key, source)
+        elif key in _MAPPING_KEYS:
+            validated[key] = _require_number_mapping(value, key, source)
         else:
             raise ConfigError(
                 f"No validation rule defined for ModelParams field {key!r}. "
@@ -356,6 +366,37 @@ def _require_positive_int_tuple(
     return tuple(
         _require_positive_int(item, f"{key} element", source) for item in value
     )
+
+
+def _require_number_mapping(
+    value: Any, key: str, source: Path | str
+) -> Mapping[str, Any]:
+    """Assert ``value`` is a non-empty mapping of string keys to numbers.
+
+    Returned as a :class:`~types.MappingProxyType` over a copy, for the same
+    reason list keys become tuples: ``ModelParams`` is ``frozen=True``, but a
+    plain dict field would still be mutable in place, making a cross-module
+    config edit an invisible side effect (ADR-14, ADR-31).
+
+    Values are left in their parsed types rather than coerced to ``float``:
+    they are forwarded verbatim to ``xgboost.XGBRegressor``, which requires
+    ``n_estimators`` and ``random_state`` to be genuine ints.
+
+    Raises:
+        ConfigError: If the value is not a non-empty mapping, or any key is
+            not a string, or any value is not a number. ``bool`` is rejected
+            explicitly, being an ``int`` subclass in Python.
+    """
+    if not isinstance(value, dict) or not value:
+        raise ConfigError(f"{source}: {key} must be a non-empty mapping, got {value!r}")
+    for name, item in value.items():
+        if not isinstance(name, str):
+            raise ConfigError(f"{source}: {key} keys must be strings, got {name!r}")
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ConfigError(
+                f"{source}: {key}[{name!r}] must be a number, got {item!r}"
+            )
+    return MappingProxyType(dict(value))
 
 
 def _require_date_string(value: Any, key: str, source: Path | str) -> str:

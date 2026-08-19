@@ -40,6 +40,16 @@ def test_shipped_model_params_match_documented_inventory() -> None:
         test_start_date="2023-01-01",
         lag_days=(7, 14, 28),
         rolling_mean_days=(7, 28),
+        forecast_horizon_days=(7, 14),
+        xgboost_params={
+            "n_estimators": 300,
+            "max_depth": 4,
+            "learning_rate": 0.05,
+            "subsample": 0.8,
+            "colsample_bytree": 0.8,
+            "min_child_weight": 5,
+            "random_state": 42,
+        },
         min_directional_accuracy=0.58,
         binomial_significance_threshold=0.01,
         pmi_max_lag_months=3,
@@ -80,6 +90,35 @@ def test_list_valued_keys_become_tuples(write_yaml: WriteYaml) -> None:
     params = load_model_params(write_yaml(VALID_MODEL_PARAMS))
     assert params.lag_days == (7, 14, 28)
     assert params.rolling_mean_days == (7, 28)
+
+
+def test_forecast_horizons_become_a_tuple(write_yaml: WriteYaml) -> None:
+    params = load_model_params(write_yaml(VALID_MODEL_PARAMS))
+    assert params.forecast_horizon_days == (7, 14)
+
+
+def test_xgboost_params_load_verbatim_without_coercion(
+    write_yaml: WriteYaml,
+) -> None:
+    # Forwarded straight to XGBRegressor, which needs genuine ints for
+    # n_estimators and random_state — a blanket float() would break it.
+    params = load_model_params(write_yaml(VALID_MODEL_PARAMS))
+    assert dict(params.xgboost_params) == VALID_MODEL_PARAMS["xgboost_params"]
+    assert isinstance(params.xgboost_params["n_estimators"], int)
+    assert isinstance(params.xgboost_params["learning_rate"], float)
+
+
+def test_xgboost_params_cannot_be_mutated_through_the_loaded_config(
+    write_yaml: WriteYaml,
+) -> None:
+    # frozen=True only makes the field binding immutable; a plain dict would
+    # still be editable in place, making a config edit an invisible
+    # cross-module side effect (ADR-31, following the lag_days precedent).
+    path = write_yaml(VALID_MODEL_PARAMS)
+    params = load_model_params(path)
+    with pytest.raises(TypeError):
+        params.xgboost_params["max_depth"] = 99  # type: ignore[index]
+    assert load_model_params(path).xgboost_params["max_depth"] == 4
 
 
 def test_model_params_are_frozen(write_yaml: WriteYaml) -> None:
@@ -137,6 +176,14 @@ def test_malformed_yaml_raises_config_error(tmp_path: Path) -> None:
         ("lag_days", [7, 0]),
         ("lag_days", [7, -14]),
         ("lag_days", 7),  # scalar, not a list
+        ("forecast_horizon_days", []),
+        ("forecast_horizon_days", [7, 0]),
+        ("forecast_horizon_days", [7, -14]),
+        ("forecast_horizon_days", 7),  # scalar, not a list
+        ("xgboost_params", {}),  # empty mapping configures nothing
+        ("xgboost_params", {"max_depth": "4"}),  # non-numeric value
+        ("xgboost_params", {"max_depth": True}),  # bool is an int subclass
+        ("xgboost_params", [4, 5]),  # list, not a mapping
         ("test_start_date", "01-01-2023"),
         ("test_start_date", "2023-13-01"),
         ("test_start_date", "not-a-date"),

@@ -414,6 +414,8 @@ def _full_anomaly_frame() -> pd.DataFrame:
             "roi_id": ["BTH", "BTH"],
             "anomaly_score": [0.1, 0.2],
             "wind_corrected_anomaly": [0.05, 0.15],
+            # Persisted since ADR-29 — model.build_features' only wind source.
+            "wind_speed_ms": [3.2, 4.8],
             "holiday_flag": [False, True],
             "qa_pass_rate": [0.9, 0.8],
             "low_confidence_baseline": [False, True],
