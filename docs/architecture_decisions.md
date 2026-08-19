@@ -1,6 +1,6 @@
 # Architecture Decisions
 
-> **Purpose:** Every settled design decision (ADR-01 through ADR-28), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
+> **Purpose:** Every settled design decision (ADR-01 through ADR-34), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
 > **Audience:** Anyone questioning a design choice; AI agents needing rationale before proposing a change.
 > **Read when:** Before re-opening any design decision; whenever another document says "see ADR-N."
 > **Depends on:** [project_overview.md](project_overview.md)
@@ -35,6 +35,12 @@
 - [ADR-26: `gap` and "unobserved" are different things — coverage attribution keys on qa_pass_rate, not gap](#adr-26-gap-and-unobserved-are-different-things--coverage-attribution-keys-on-qa_pass_rate-not-gap)
 - [ADR-27: `bulk_download` accepts a token provider — ADR-15's "re-run it yourself" does not survive an unattended run](#adr-27-bulk_download-accepts-a-token-provider--adr-15s-re-run-it-yourself-does-not-survive-an-unattended-run)
 - [ADR-28: Thin-baseline anomalies are disclosed, not filtered — the composite must not silently launder them](#adr-28-thin-baseline-anomalies-are-disclosed-not-filtered--the-composite-must-not-silently-launder-them)
+- [ADR-29: `wind_speed_ms` joins the persisted anomaly schema — the wind feature had no source on disk](#adr-29-wind_speed_ms-joins-the-persisted-anomaly-schema--the-wind-feature-had-no-source-on-disk)
+- [ADR-30: `build_features` takes its windows as parameters and the per-ROI table as an input](#adr-30-build_features-takes-its-windows-as-parameters-and-the-per-roi-table-as-an-input)
+- [ADR-31: XGBoost hyperparameters are config, as one nested mapping](#adr-31-xgboost-hyperparameters-are-config-as-one-nested-mapping)
+- [ADR-32: The target is the h-day-ahead *change* in CIAI, and the directional metric differences nothing](#adr-32-the-target-is-the-h-day-ahead-change-in-ciai-and-the-directional-metric-differences-nothing)
+- [ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check](#adr-33-nbs-is-the-pre-registered-pmi-series-caixin-is-a-robustness-check)
+- [ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against](#adr-34-viz-input-contracts-the-plotly-map-api-and-what-self-contained-is-asserted-against)
 
 ---
 
@@ -97,7 +103,7 @@ The original framing (`p<0.10` minimum, `p<0.05` preferred) implied `p<0.10` was
 **Max lag stays `pmi_max_lag_months = 3`.** PMI is monthly; CIAI is aggregated to monthly for this comparison. Beyond 3 months the economic interpretation breaks down — there's no physical mechanism by which atmospheric NO₂ 90+ days ago predicts today's manufacturing sentiment. ±1 month was considered and rejected as too narrow to find the optimal lead in what's meant to be a leading-indicator search; ±3 is standard in the econometric alternative-data literature.
 
 **ADR-14: Config is loaded once through a validating `src/config.py`, into frozen dataclasses**
-Nearly every function in [module_specifications.md](module_specifications.md) takes a threshold as an explicit parameter with the instruction "no defaults — must be passed explicitly from config" (`compute_baseline`, `build_ciai_score`, `get_holiday_mask`, `train_test_split_temporal`, `compute_cross_correlation`). That rule is what keeps [configuration.md](configuration.md) the single source of truth — but the original spec named no function that actually reads the YAML, which would have left each module free to `yaml.safe_load` its own copy. Nine independent readers is nine places for a key rename to silently diverge, and the "single source of truth" property would hold only in the documentation.
+Nearly every function in [module_specifications.md](module_specifications.md) takes a threshold as an explicit parameter with the instruction "no defaults — must be passed explicitly from config" (`compute_baseline`, `build_ciai_score`, `get_holiday_mask`, `build_features` (ADR-30), `train_test_split_temporal`, `compute_cross_correlation`). That rule is what keeps [configuration.md](configuration.md) the single source of truth — but the original spec named no function that actually reads the YAML, which would have left each module free to `yaml.safe_load` its own copy. Nine independent readers is nine places for a key rename to silently diverge, and the "single source of truth" property would hold only in the documentation.
 
 `src/config.py` is the one reader. It exposes `load_model_params()` and `load_rois()`.
 
@@ -299,3 +305,97 @@ ADR-23 already guards a baseline that is zero or negative (`anomaly_score = NaN`
 Instead `signal.summarize_coverage` reports `low_confidence_fraction` and `extreme_anomaly_count` as **additional distinct keys**, following the rule ADR-20 set for the gap and low-coverage fractions: related quantities that describe different failures are reported side by side and never collapsed into one figure. A CIAI value should never be read without knowing what share of it rests on a single prior year. This is not a fix for the fragility — the fragility is inherent to a ratio against a short history and is resolved only by acquiring more years — it is a guarantee that the fragility is visible rather than inferred.
 
 **This is not a pilot artefact and will not disappear at full scale.** The pilot's ratio is inflated by its thinned prior year, but ADR-10's known limitation means the COVID window carries `baseline_years_used = 1` in the *full* dataset too, no matter how complete the acquisition. The full run will concentrate thin baselines exactly where the index is most scrutinised. Phase 2 must report this fraction alongside the COVID-drop check, not after it.
+
+**ADR-29: `wind_speed_ms` joins the persisted anomaly schema — the wind feature had no source on disk**
+`model.build_features` is specified to produce a `wind_speed` feature, and [machine_learning.md](machine_learning.md) and the MODEL_CARD template both name it. But `wind_speed_ms` existed only *in memory*, inside `correction.apply_wind_correction`'s return value: `signal.ANOMALY_DAILY_COLUMNS` did not list it, so `save_anomaly_daily` projected it away on the path to disk. Every function did exactly what its own spec said; the column simply had no persisted source anywhere in the pipeline, and Phase 3 would have discovered this only when it tried to read one.
+
+**The decision: `wind_speed_ms` is part of `anomaly_daily.parquet`.** It is added to `ANOMALY_DAILY_COLUMNS` and to the documented schema in [data_pipeline.md](data_pipeline.md). This is additive and costs nothing: the column is already present in the frame at save time, so no value is recomputed and no upstream stage changes.
+
+Rejected alternative: dropping `wind_speed` from the feature set. Wind is the single confounder the project spends an entire module correcting for (ADR-04, ADR-24) — NO₂ disperses under wind, so a windy day looks like a quiet factory. Handing the model no view of the variable whose effect the pipeline works hardest to remove is a silent capability reduction, and it would have contradicted two documents that promise the feature.
+
+**Consequence for data already on disk.** The `anomaly_daily.parquet` written before this decision carries the old seven-column schema and will fail `save_anomaly_daily`'s successor on read-modify-write. It is **not** regenerated here: doing so requires a live ERA5 fetch, which is a Phase 2 operation, not a Phase 3 one. The next run of `02_signal_engineering.ipynb` produces the current schema.
+
+**ADR-30: `build_features` takes its windows as parameters and the per-ROI table as an input**
+[module_specifications.md](module_specifications.md) published `build_features(ciai_df)` with the note that lag and window values are "read from `model_params.yaml`". ADR-14 forbids any module but `config.py` from opening a YAML file. Both rules could not hold, and the conflict is not cosmetic — ADR-14 exists precisely so that a threshold cannot be read twice in two places and drift.
+
+**The decision: ADR-14 wins, and the signature becomes**
+
+```python
+def build_features(
+    ciai_df: pd.DataFrame,
+    anomaly_df: pd.DataFrame,
+    *,
+    lag_days: tuple[int, ...],
+    rolling_mean_days: tuple[int, ...],
+) -> pd.DataFrame:
+```
+
+Keyword-only, required, no defaults — identical to the pattern `compute_baseline`, `compute_anomaly`, `build_ciai_score`, `get_holiday_mask`, and `apply_wind_correction` already follow. `build_features` joins the list of functions in ADR-14 that take their thresholds explicitly.
+
+**`anomaly_df` is a second required input, not an optional extra.** `ciai_daily.parquet` is the composite: `date, ciai_score, roi_count, low_coverage`. It carries neither `holiday_flag` nor `wind_speed_ms` (ADR-29), so two of the six documented features cannot be derived from it at all. They are aggregated per date from the per-ROI table — wind as a NaN-skipping mean across ROIs, the holiday flag as `any`, which is a reduction rather than a vote because the mask is date-keyed by construction.
+
+Two behaviours are pinned here because both are easy to get subtly wrong. Rolling means are **shifted one day**, so no feature window includes its own row's date; this is not leakage for a *t+h* target, but the distinction is fine enough to be worth making explicit in code rather than leaving to a reader. And lags are computed **before** `low_coverage` dates are excluded, so removing a low-coverage day does not silently redefine what "7 days ago" means for the days around it. The composite is emitted as one row per date over a contiguous daily range, so a positional shift is a shift in days.
+
+**ADR-31: XGBoost hyperparameters are config, as one nested mapping**
+`train_xgboost(X_train, y_train, params: dict)` was published with the note "params read from `model_params.yaml`", but that file contained no XGBoost hyperparameters — and `config.py::_require_exact_keys` makes any undeclared key a hard load error, so there was no way to add them informally. The hyperparameters were, in effect, undefined.
+
+**The decision: two new keys.** `forecast_horizon_days: [7, 14]` names the two models ADR-06 calls for, and `xgboost_params` carries the hyperparameters as a **nested mapping**:
+
+```yaml
+xgboost_params:
+  n_estimators: 300
+  max_depth: 4
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 5
+  random_state: 42
+```
+
+A nested mapping rather than seven flat scalars (`xgb_max_depth`, …) for two reasons. It maps directly onto the `params: dict` the published signature already takes, so no unpacking layer is invented; and adding a hyperparameter later becomes a YAML edit alone, rather than a YAML edit plus a dataclass field plus a validation-rule assignment. The flat form was rejected because it would inflate `ModelParams` with seven fields **no CIAI logic ever reads** — they are forwarded as an opaque bundle to a third-party constructor, never consulted individually, and a config schema should reflect how a value is used.
+
+`config.py` gains a `_MAPPING_KEYS` rule group and a `_require_number_mapping` validator: non-empty mapping, string keys, numeric values, `bool` rejected explicitly because it is an `int` subclass in Python and a stray `true` would otherwise validate as 1. Values are **not** coerced to `float` — they go straight to `XGBRegressor`, which requires genuine ints for `n_estimators` and `random_state`.
+
+**The mapping is returned as a `MappingProxyType`.** `ModelParams` is `frozen=True`, but that freezes only the field *binding*; a plain dict field would still be editable in place, which is exactly the invisible cross-module side effect ADR-14 set out to prevent. This follows the precedent already set for `lag_days`, where list-valued keys become tuples for the same reason. The one consequence is that `train_xgboost`'s parameter is typed `Mapping[str, Any]` rather than `dict` — a widening that accepts the proxy and a dict alike, and changes no behaviour.
+
+**ADR-32: The target is the h-day-ahead *change* in CIAI, and the directional metric differences nothing**
+Two defects, one root cause: nothing defined the target variable. `train_xgboost` returns an `XGBRegressor` while the Definition of Done is a *directional* metric, and no function constructed `y` at all. Compounding it, `evaluate_directional_accuracy` was documented as comparing `sign(Δpred)` to `sign(Δtrue)` — which expects *level* series and differences them internally — while `compute_persistence_baseline` already returned *directions*. Differencing a sign series is meaningless, so the two contracts could not both be honoured.
+
+**The decision: one definition, applied consistently.**
+
+- **Target for horizon `h`:** `y_h = ciai_score.shift(-h) - ciai_score`, the realized change in the composite `h` days ahead. Float-valued, regressed by `XGBRegressor`.
+- **`evaluate_directional_accuracy(y_true, y_pred)`** compares `sign(y_true) == sign(y_pred)` **directly**. Both arguments are already change series; the function differences nothing itself.
+- **`compute_persistence_baseline(y_true)`** returns `y_true.shift(1)` — the most recent realized change, whose sign is the persistence prediction, exactly as ADR-12 words it. It is now the same kind of object as a model prediction, which is what lets `compare_baselines` push all three through one metric function.
+- **Rows where `y_true` is exactly `0.0` leave the denominator.** A zero change has no direction, and scoring it either way needs an arbitrary tie-break with no principled answer — the same objection ADR-12 raised against a "predict no change" baseline. A `y_pred` of exactly `0.0` is *not* excluded; it scores as a miss, because the model was asked for a direction and declined to give one.
+- **Rows lost to `shift(-h)` at the end of the series are dropped, never filled**, as is the leading row lost to the persistence shift.
+- **`n` for the binomial test is the number of rows that actually scored**, after every drop above, computed at call time by `count_scored_rows`. It is smaller than the test set, and ADR-12 is explicit that it is never assumed.
+
+Rejected alternative: predicting the CIAI *level* at `t+h` and differencing the predictions. The level is strongly autocorrelated and largely trivial to predict, so it would dominate the regression loss while the metric that judges the model only ever looks at the change. Optimising a quantity you do not evaluate is how a model clears MSE and fails directional accuracy.
+
+One property worth stating because it flatters nobody: with `h = 7` on daily data, consecutive targets share six of their seven daily increments, so the target series is strongly autocorrelated and **persistence is a genuinely strong baseline**. ADR-12 requires beating it, and that requirement is doing real work.
+
+**ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check**
+`load_pmi` returns two series, `pmi_nbs` and `pmi_caixin`, while `compute_cross_correlation` takes one. Testing both means 14 correlations, but `summarize_validation` reports `n_lags_tested = 7` — understating by half the multiple-comparison exposure ADR-13 exists to disclose. Worse, with two series and a single "one lag must clear the bar" gate, a null result on one series and a pass on the other has no stated resolution, which is the condition under which cherry-picking happens without anyone deciding to cherry-pick.
+
+**The decision: NBS is the primary, pre-registered series, and the Phase 4 gate is judged on it alone.** Caixin is computed and reported as a robustness check. **If NBS fails and Caixin passes, the pre-registered test failed** — ADR-13's stopping rule applies and the honest null result is shipped and documented. Switching series at that point is precisely the cherry-pick that rule forbids.
+
+NBS is primary because it is the official series with the longer history and the broader, state-owned-inclusive sample; Caixin skews toward smaller private exporters. Neither is "better", but one has to be named *in advance*, and naming it afterwards is not pre-registration.
+
+`summarize_validation` keeps its four documented keys and is called once per series — its shape is fixed by ADR-13 and does not grow. The two-series disclosure belongs to the caller that ran both, so `04_validation.ipynb` and MODEL_CARD.md must state: 7 lags per series, 2 series examined, **14 correlations computed in total**, gate judged on NBS.
+
+Rejected alternative: pooling the two series, or reporting whichever performed better. The first invents a composite index nobody publishes and no reader can check; the second is the cherry-pick stated plainly.
+
+**ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against**
+Three separate defects in the published `viz.py` specification.
+
+**(a) `make_roi_map(ciai_df, rois)` could not work.** It is specified to colour each ROI by its CIAI score, but `ciai_daily.parquet` *is* the composite — a single national number per date, with no `roi_id` column and no per-ROI decomposition. There was nothing in that frame to colour a map by. **The decision: `make_roi_map(anomaly_df, rois)`** takes the per-ROI table and colours each ROI by its most recent non-null `wind_corrected_anomaly`, placed at the bounding-box centroid computed from the `ROI` dataclass. The scale is diverging and centred on zero, because the anomaly is signed and a sequential scale would render a fall in activity and a rise as merely two shades.
+
+**(b) `scatter_mapbox` is deprecated.** The pinned plotly is **6.9.0** (`requirements.lock`), where the Mapbox trace family still exists but is superseded by the MapLibre one. **The decision: use `go.Scattermap`**, with a token-free `carto-positron` basemap. One code path is written for the pinned version — no runtime version detection and no fallback branch, per [CLAUDE.md](CLAUDE.md) § 2's rule against speculative code.
+
+**(c) "Self-contained" must be asserted against the markup, not against a substring search.** `export_dashboard` inlines the plotly bundle into the first figure (`include_plotlyjs="inline"`) and omits it from the rest (`include_plotlyjs=False`), composing `full_html=False` fragments into one document — so the ~3 MB library is embedded exactly once rather than fetched from a CDN, and the file opens offline.
+
+The natural test for that, asserting the output contains no `src="http` and no `cdn.plot.ly`, **can never pass and is not used.** Plotly 6.9.0's own minified source contains the string `cdn.plot.ly` as the default value of its `topojsonURL` option, and a `https://unpkg.com/maki@2.1.0/...` icon URL inside the map code. Both are inert for these figures — `topojsonURL` is read only by choropleth and geo traces, and the maki loader only by map traces using icon images rather than the circle markers used here — but both are *present as bytes* in any correctly-inlined page. A substring search therefore fails on a perfect file, which makes it a test of plotly's minifier rather than of this project.
+
+What is asserted instead is that the document *references* nothing external for loading: no `<script src=…>`, no `<link href="http…">`, no remote `<img>` or `<iframe>`. That is the property that actually matters and the one that can actually regress.
+
+One honest limitation, disclosed rather than hidden: the ROI map's **basemap tiles are fetched at view time**. That is inherent to every tile-based map and is not something inlining can fix; the *data* is embedded, the backdrop is not.

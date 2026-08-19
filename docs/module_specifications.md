@@ -419,13 +419,15 @@ def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
     gap is fixed by downloading more scenes, a below-threshold day by
     revisiting roi_qa_pass_rate_threshold (ADR-20, ADR-23)."""
 
-def save_anomaly_daily(df: pd.DataFrame, path: Path) -> None:
+def save_anomaly_daily(df: pd.DataFrame, path: Path | None = None) -> None:
     """Validate schema then save atomically (ADR-11) to
-    data/processed/anomaly_daily.parquet.
+    data/processed/anomaly_daily.parquet. path defaults to that location.
     Schema: date, roi_id, anomaly_score, wind_corrected_anomaly,
-    holiday_flag, qa_pass_rate, low_confidence_baseline."""
+    wind_speed_ms, holiday_flag, qa_pass_rate, low_confidence_baseline.
+    wind_speed_ms is persisted because model.build_features has no other
+    source for its wind feature (ADR-29)."""
 
-def save_ciai_daily(df: pd.DataFrame, path: Path) -> None:
+def save_ciai_daily(df: pd.DataFrame, path: Path | None = None) -> None:
     """Validate schema then save atomically (ADR-11) to
     data/processed/ciai_daily.parquet.
     Schema: date, ciai_score, roi_count, low_coverage."""
@@ -438,12 +440,38 @@ RANDOM_BASELINE_ACCURACY = 0.5
 tuned. Not a config value; do not move to YAML. See
 architecture_decisions.md ADR-12."""
 
-def build_features(ciai_df: pd.DataFrame) -> pd.DataFrame:
-    """Engineered features: lags and rolling means read from
-    model_params.yaml (lag_days: [7, 14, 28], rolling_mean_days: [7, 28] —
-    see configuration.md, ADR-12 context), plus wind_speed, holiday_flag,
-    month_sin, month_cos. No magic numbers — all lag/window values read
-    from model_params.yaml."""
+def build_features(
+    ciai_df: pd.DataFrame,
+    anomaly_df: pd.DataFrame,
+    *,
+    lag_days: tuple[int, ...],
+    rolling_mean_days: tuple[int, ...],
+) -> pd.DataFrame:
+    """Engineered features: ciai_lag_{n} for each lag_days entry,
+    ciai_roll_{n} for each rolling_mean_days entry, plus wind_speed,
+    holiday_flag, month_sin, month_cos.
+    Windows are passed explicitly from config, never read here — ADR-14
+    makes config.py the only YAML reader (ADR-30).
+    anomaly_df is required, not optional: ciai_daily.parquet carries
+    neither holiday_flag nor wind_speed_ms, so both are aggregated per
+    date from the per-ROI table (ADR-29, ADR-30).
+    Rolling means are shifted one day so no window includes its own row's
+    date. Lags are computed BEFORE low_coverage dates are excluded, so
+    removing a low-coverage day does not redefine what "7 days ago" means
+    for its neighbours.
+    Excludes low_coverage=True dates. Rows with any NaN feature (the
+    lag/rolling warm-up) are dropped, never imputed.
+    Returns date, ciai_score, and one column per feature, indexed 0..n-1."""
+
+
+def build_target(features_df: pd.DataFrame, *, horizon_days: int) -> pd.Series:
+    """The ADR-32 target: ciai_score.shift(-horizon_days) - ciai_score, the
+    realized change in the composite horizon_days ahead. Float-valued and
+    regressed, even though the metric judging it is directional.
+    Trailing horizon_days rows are NaN — those dates have no realized
+    future — and are left for train_test_split_temporal to drop, never
+    filled. Rejected alternative: predicting the level at t+h and
+    differencing predictions (ADR-32)."""
 
 def train_test_split_temporal(
     df: pd.DataFrame, test_start: str
@@ -451,21 +479,44 @@ def train_test_split_temporal(
     """Time-aware split. No shuffle. test_start comes from config
     (test_start_date, default reasoning documented in
     architecture_decisions.md ADR-12 context — no in-code default).
+    Drops rows with a NaN target before splitting.
+    RAISES if either side is empty, naming test_start and the data's
+    actual span. Never returns an empty test set and never adjusts
+    test_start to make a split produce rows — on pilot data an empty test
+    set is the expected, correct result.
+    date and ciai_score are excluded from X; ciai_score is what the target
+    is built from, not an input (ADR-32).
     Returns X_train, X_test, y_train, y_test."""
 
 def train_xgboost(
-    X_train: pd.DataFrame, y_train: pd.Series, params: dict
+    X_train: pd.DataFrame, y_train: pd.Series, params: Mapping[str, Any]
 ) -> xgb.XGBRegressor:
-    """Train XGBoost regressor. params read from model_params.yaml."""
+    """Train XGBoost regressor. params is ModelParams.xgboost_params,
+    passed by the caller and forwarded verbatim — no hyperparameter is
+    set, defaulted, or overridden here (ADR-31). Typed Mapping rather than
+    dict because config returns an immutable proxy."""
 
 def evaluate_directional_accuracy(
     y_true: pd.Series, y_pred: pd.Series
 ) -> float:
-    """Primary metric: fraction of periods where sign(Δpred) == sign(Δtrue)."""
+    """Primary metric: fraction of rows where sign(y_true) == sign(y_pred).
+    Both arguments are ALREADY change series (ADR-32), so this differences
+    nothing itself — handing it two level series silently measures the
+    wrong thing.
+    Rows where either side is NaN, and rows where y_true is exactly 0.0,
+    leave the denominator: a zero change has no direction and scoring it
+    would need an arbitrary tie-break. A y_pred of exactly 0.0 is NOT
+    excluded — it scores as a miss.
+    Raises if no rows remain, rather than returning 0.0, which would read
+    as a catastrophic model rather than an empty evaluation."""
 
 def compute_persistence_baseline(y_true: pd.Series) -> pd.Series:
-    """Naive/persistence directional baseline: predicted direction at t
-    = actual direction of the most recent realized change (sign at t-1).
+    """Naive/persistence directional baseline: returns y_true.shift(1), so
+    the predicted direction at t is the sign of the change realized at
+    t-1. Because the target is already a change series (ADR-32), the
+    result is the same kind of object as a model prediction, which is what
+    lets compare_baselines push all three through one metric function.
+    Its leading row is NaN and is dropped at scoring time, never filled.
     See architecture_decisions.md ADR-12 for why this is preferred over a
     'predict no change' baseline (which has no principled tie-breaking
     rule for a binary directional metric)."""
@@ -484,28 +535,72 @@ def compute_binomial_significance(accuracy: float, n: int) -> float:
     at call time — never a hardcoded/assumed sample size (ADR-12).
     Returns the p-value."""
 
+def count_scored_rows(y_true: pd.Series, y_pred: pd.Series) -> int:
+    """Number of rows evaluate_directional_accuracy actually scores, after
+    NaN and zero-change rows drop out. Exists so n for
+    compute_binomial_significance is measured rather than assumed — it is
+    smaller than the test set, and ADR-12 forbids a hardcoded N."""
+
 def compute_shap(
     model: xgb.XGBRegressor, X: pd.DataFrame
 ) -> shap.Explanation:
-    """Return SHAP values for full feature matrix."""
+    """Return SHAP values for full feature matrix. Returns the Explanation
+    rather than raw arrays, because viz.make_shap_summary reads feature
+    names off it."""
+
+def save_model(model: xgb.XGBRegressor, path: Path) -> None:
+    """Pickle the model to path atomically — temp file then os.replace,
+    the same ADR-11 pattern as io_utils.write_parquet_atomic. Written
+    inline rather than generalising io_utils, which exists to share the
+    parquet writer among three callers. Creates parent directories."""
+
+def load_model(path: Path) -> xgb.XGBRegressor:
+    """Read back a regressor written by save_model, so 05_dashboard can
+    explain the model Phase 3 saved rather than retraining a second copy
+    that could silently diverge. pickle.load executes arbitrary code — for
+    artifacts this pipeline wrote, never a downloaded file.
+    Raises FileNotFoundError naming the notebook that produces it."""
 ```
 
 ## `src/validation.py`
 ```python
 def load_pmi(path: Path) -> pd.DataFrame:
-    """Ingest NBS + Caixin PMI CSVs. Standardize columns.
+    """Ingest the user-supplied NBS + Caixin PMI CSV. Standardize columns.
+    NEVER creates, downloads, or synthesises this file — raises
+    FileNotFoundError naming the path and its provenance if absent.
+    Validates monthly frequency, no duplicate months, and values inside a
+    plausible diffusion-index range (outside it is a parsing error, not a
+    reading).
     Schema: date (UTC Timestamp, first of month), pmi_nbs (float64),
     pmi_caixin (float64)."""
+
+def aggregate_ciai_monthly(ciai_df: pd.DataFrame) -> pd.Series:
+    """Mean ciai_score per calendar month, indexed by month start,
+    excluding low_coverage=True days. PMI is monthly and CIAI is daily;
+    aggregating up loses less than interpolating down. Months with no
+    usable day are absent rather than NaN."""
 
 def compute_cross_correlation(
     ciai_monthly: pd.Series, pmi: pd.Series, max_lag: int
 ) -> pd.DataFrame:
     """Pearson r and p-value at each lag from -max_lag to +max_lag months.
     max_lag comes from config (pmi_max_lag_months, ADR-13) — no default.
-    Schema: lag (int), r (float64), p_value (float64)."""
+    SIGN CONVENTION: a positive lag means CIAI LEADS PMI by that many
+    months; at lag k the pairs correlated are (ciai[t], pmi[t + k]).
+    Inverting this inverts the project's central claim, so it is asserted
+    in tests, not merely documented.
+    Called once per series — NBS decides the gate, Caixin is a robustness
+    check, never pooled (ADR-33).
+    Raises if any lag has fewer than 3 overlapping months: a Pearson r on
+    two points is +/-1.0 by construction.
+    Schema: lag (int), r (float64), p_value (float64), sorted by lag."""
 
 def find_lead_lag(corr_df: pd.DataFrame) -> int:
-    """Return lag (months) at maximum absolute r."""
+    """Return lag (months) at maximum absolute r. Absolute, not signed: a
+    strong negative correlation is as much evidence of a relationship as a
+    positive one. Ties break toward the smaller |lag| (the less
+    extravagant claim); a remaining tie between +k and -k breaks to -k,
+    crediting CIAI with no lead it did not earn."""
 
 def summarize_validation(corr_df: pd.DataFrame) -> dict:
     """Return {best_r, best_lag, p_value, n_lags_tested}. n_lags_tested
@@ -517,17 +612,36 @@ def summarize_validation(corr_df: pd.DataFrame) -> dict:
 
 ## `src/viz.py`
 ```python
-def make_roi_map(ciai_df: pd.DataFrame, rois: dict) -> go.Figure:
-    """Plotly scatter_mapbox colored by current CIAI score per ROI."""
+def make_roi_map(anomaly_df: pd.DataFrame, rois: dict) -> go.Figure:
+    """Plotly go.Scattermap colored by each ROI's most recent non-null
+    wind_corrected_anomaly, at its bounding-box centroid.
+    Takes the PER-ROI table: ciai_daily.parquet is the composite and has
+    no roi_id, so there was never a per-ROI value in it to colour by
+    (ADR-34). Diverging scale centred on zero — the anomaly is signed.
+    go.Scattermap, not the deprecated Scattermapbox: plotly is pinned at
+    6.9.0, and one code path is written for it (ADR-34)."""
 
 def make_timeseries(
     ciai_df: pd.DataFrame, pmi_df: pd.DataFrame
 ) -> go.Figure:
-    """Dual y-axis: CIAI left, PMI right. COVID and LNY annotated."""
+    """Dual y-axis: CIAI left, both PMI series right. COVID window and
+    every LNY annotated. LNY dates come from calendar_utils.get_lny_dates,
+    never hardcoded (ADR-05). The legend marks NBS pre-registered and
+    Caixin a robustness check, so the second line cannot be misread as a
+    second attempt at the Phase 4 gate (ADR-33)."""
 
 def make_shap_summary(shap_values: shap.Explanation) -> go.Figure:
     """Plotly dot plot of mean absolute SHAP values by feature."""
 
 def export_dashboard(figures: list[go.Figure], path: Path) -> None:
-    """Write single self-contained HTML via plotly.io.write_html."""
+    """Write one self-contained HTML document, atomically (ADR-11).
+    The plotly bundle is inlined into the FIRST figure
+    (include_plotlyjs="inline") and omitted from the rest
+    (include_plotlyjs=False), all as full_html=False fragments, so the
+    library is embedded exactly once and the file opens offline.
+    Self-containment is asserted against the MARKUP — no <script src>, no
+    external <link>/<img>/<iframe> — not by searching for the substring
+    "cdn.plot.ly", which plotly's own minified source always contains
+    (ADR-34). Basemap tiles are still fetched at view time; that is
+    inherent to any tile map."""
 ```

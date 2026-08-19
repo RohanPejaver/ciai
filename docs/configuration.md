@@ -48,6 +48,15 @@ min_wind_correction_observations: 30  # ADR-24 — min paired points before an R
 test_start_date: "2023-01-01"        # ADR-12 context
 lag_days: [7, 14, 28]                # model.py build_features
 rolling_mean_days: [7, 28]           # model.py build_features
+forecast_horizon_days: [7, 14]       # ADR-31 — the t+7 and t+14 models
+xgboost_params:                      # ADR-31 — passed verbatim to XGBRegressor
+  n_estimators: 300
+  max_depth: 4
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 5
+  random_state: 42
 min_directional_accuracy: 0.58       # ADR-12
 binomial_significance_threshold: 0.01  # ADR-12
 pmi_max_lag_months: 3                # validation.py
@@ -58,6 +67,8 @@ acquisition_start_date: "2019-01-01"  # implementation_roadmap.md Phase 1 covera
 ```
 
 Every ADR pointer above resolves in [architecture_decisions.md](architecture_decisions.md).
+
+`xgboost_params` is the one **nested mapping** in this file; every other key is a scalar, a list of positive integers, or a quoted date. It is validated as a non-empty mapping of string keys to numbers (`bool` rejected) and returned as an immutable `MappingProxyType`, then forwarded verbatim to `xgboost.XGBRegressor` — no CIAI logic reads its members individually, which is why adding a hyperparameter is a YAML edit alone ([architecture_decisions.md](architecture_decisions.md) ADR-31).
 
 Two values are deliberately **not** in this file — see [coding_standards.md](coding_standards.md)'s magic-number exemption: the TROPOMI QA threshold (`0.75`, a named constant in `raster.py`) and the random-baseline accuracy (`0.5`, a named constant in `model.py`).
 

@@ -33,7 +33,7 @@ This is the GATE phase — see [implementation_roadmap.md](implementation_roadma
 The real data dependency order — `compute_anomaly` → `apply_wind_correction` → `build_ciai_score` — crosses the `signal.py`/`correction.py` file boundary; see [architecture.md](architecture.md)'s Module Call Order section if this isn't obvious from the file listing.
 
 **Output: `data/processed/anomaly_daily.parquet`** (per-ROI)
-Schema: `date, roi_id, anomaly_score, wind_corrected_anomaly, holiday_flag, qa_pass_rate, low_confidence_baseline`. `(date, roi_id)` uniqueness enforced.
+Schema: `date, roi_id, anomaly_score, wind_corrected_anomaly, wind_speed_ms, holiday_flag, qa_pass_rate, low_confidence_baseline`. `(date, roi_id)` uniqueness enforced. `wind_speed_ms` is persisted because `model.build_features` has no other source for its wind feature ([architecture_decisions.md](architecture_decisions.md) ADR-29).
 
 **Output: `data/processed/ciai_daily.parquet`** (composite)
 Schema: `date, ciai_score, roi_count, low_coverage`.

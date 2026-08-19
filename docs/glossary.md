@@ -24,6 +24,7 @@ A–C · D–L · M–P · Q–Z (alphabetical, no separate sections — table b
 | CIAI score | [module_specifications.md](module_specifications.md) `signal.build_ciai_score`; weighting rule in [architecture_decisions.md](architecture_decisions.md) ADR-09 |
 | Directional accuracy | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.evaluate_directional_accuracy` |
 | ERA5 | [architecture_decisions.md](architecture_decisions.md) ADR-04 |
+| Forecast horizon (`forecast_horizon_days`) | [architecture_decisions.md](architecture_decisions.md) ADR-31; the two models in [machine_learning.md](machine_learning.md) |
 | Gap flag (`gap`) | [data_pipeline.md](data_pipeline.md) Phase 1; interpolation rule in [architecture_decisions.md](architecture_decisions.md) ADR-08 |
 | GEE (Google Earth Engine) | [module_specifications.md](module_specifications.md) `src/auth.py` |
 | Golden Week | [architecture_decisions.md](architecture_decisions.md) ADR-05 |
@@ -37,11 +38,16 @@ A–C · D–L · M–P · Q–Z (alphabetical, no separate sections — table b
 | MODEL_CARD.md | [machine_learning.md](machine_learning.md) |
 | OFFL (Offline product) | [architecture_decisions.md](architecture_decisions.md) ADR-08 |
 | Persistence baseline | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.compute_persistence_baseline` |
-| PMI (NBS / Caixin) | [module_specifications.md](module_specifications.md) `validation.load_pmi`; usage in [validation.md](validation.md) |
+| PMI (NBS / Caixin) | [module_specifications.md](module_specifications.md) `validation.load_pmi`; usage in [validation.md](validation.md); which series gates in [architecture_decisions.md](architecture_decisions.md) ADR-33 |
+| Pre-registered series (PMI) | [architecture_decisions.md](architecture_decisions.md) ADR-33; methodology in [validation.md](validation.md) |
 | `qa_pass_rate` | [data_pipeline.md](data_pipeline.md) Phase 1; thresholds in [architecture_decisions.md](architecture_decisions.md) ADR-08/09 |
 | Random baseline | [architecture_decisions.md](architecture_decisions.md) ADR-12 |
+| Robustness check (PMI) | [architecture_decisions.md](architecture_decisions.md) ADR-33 |
 | ROI (Region of Interest) | [configuration.md](configuration.md) |
 | SHAP | [module_specifications.md](module_specifications.md) `model.compute_shap`; rationale in [architecture_decisions.md](architecture_decisions.md) ADR-06 |
+| Target (model) | [architecture_decisions.md](architecture_decisions.md) ADR-32; definition in [machine_learning.md](machine_learning.md) |
 | TFT (Temporal Fusion Transformer) | [architecture_decisions.md](architecture_decisions.md) ADR-06 |
 | TROPOMI | [project_overview.md](project_overview.md); QA threshold in [architecture_decisions.md](architecture_decisions.md) ADR-08 |
 | `wind_corrected_anomaly` | [module_specifications.md](module_specifications.md) `correction.apply_wind_correction`; rationale in [architecture_decisions.md](architecture_decisions.md) ADR-04 |
+| `wind_speed_ms` | [module_specifications.md](module_specifications.md) `correction.fetch_era5_wind`; why it is persisted in [architecture_decisions.md](architecture_decisions.md) ADR-29 |
+| `xgboost_params` | [configuration.md](configuration.md) key inventory; rationale in [architecture_decisions.md](architecture_decisions.md) ADR-31 |

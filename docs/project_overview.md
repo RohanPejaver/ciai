@@ -19,7 +19,7 @@
 **One-line:** A daily alternative economic indicator derived from Sentinel-5P satellite NO₂ emissions over 4 Chinese industrial clusters, validated against China PMI releases.
 **Purpose:** Quantitative research portfolio piece demonstrating alternative data sourcing, geospatial signal processing, and economic nowcasting.
 **Runtime:** Google Colab (primary). **Python 3.12** — the tested and locked environment ([architecture_decisions.md](architecture_decisions.md) ADR-22); `requires-python` declares a `>=3.11` floor, but 3.12 is what CI runs and what Colab ships. Earlier development ran on 3.9 and no longer does. All data from free public APIs.
-**Status:** Phase 1 complete (acquisition + raster). Phase 2 in progress.
+**Status:** Every pipeline module for Phases 1–5 is written and unit-tested (`src/model.py`, `validation.py`, `viz.py` landed with ADR-29…ADR-34). **No phase gate past Phase 0 is met**, because the gates are measurements and the full acquisition has not been run — only staged pilot data is on disk. Phases 3 and 4 in particular are *code-complete and measurement-blocked*: on pilot data the temporal split is empty by construction, which is the correct result and not a defect. Per-item status with evidence: [HANDOFF.md](HANDOFF.md); gate definitions: [implementation_roadmap.md](implementation_roadmap.md).
 
 ## Local Setup
 
