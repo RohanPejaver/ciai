@@ -1,6 +1,6 @@
 # Architecture Decisions
 
-> **Purpose:** Every settled design decision (ADR-01 through ADR-34), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
+> **Purpose:** Every settled design decision (ADR-01 through ADR-34, plus ADR-35 **proposed and not yet ratified**), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
 > **Audience:** Anyone questioning a design choice; AI agents needing rationale before proposing a change.
 > **Read when:** Before re-opening any design decision; whenever another document says "see ADR-N."
 > **Depends on:** [project_overview.md](project_overview.md)
@@ -41,6 +41,7 @@
 - [ADR-32: The target is the h-day-ahead *change* in CIAI, and the directional metric differences nothing](#adr-32-the-target-is-the-h-day-ahead-change-in-ciai-and-the-directional-metric-differences-nothing)
 - [ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check](#adr-33-nbs-is-the-pre-registered-pmi-series-caixin-is-a-robustness-check)
 - [ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against](#adr-34-viz-input-contracts-the-plotly-map-api-and-what-self-contained-is-asserted-against)
+- [ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result **(PROPOSED)**](#adr-35-a-phase-3-stopping-rule--one-re-check-pass-then-ship-the-honest-result-proposed)
 
 ---
 
@@ -399,3 +400,96 @@ The natural test for that, asserting the output contains no `src="http` and no `
 What is asserted instead is that the document *references* nothing external for loading: no `<script src=…>`, no `<link href="http…">`, no remote `<img>` or `<iframe>`. That is the property that actually matters and the one that can actually regress.
 
 One honest limitation, disclosed rather than hidden: the ROI map's **basemap tiles are fetched at view time**. That is inherent to every tile-based map and is not something inlining can fix; the *data* is embedded, the backdrop is not.
+
+**ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result (PROPOSED)**
+
+> **STATUS: PROPOSED — awaiting user approval. Not in force.** Unlike every
+> other ADR in this file, this one has not been ratified. It is a methodology
+> commitment about how a *failing* result will be handled, and it is the user's
+> to approve, amend, or reject. Do not cite it as settled, and do not act on it,
+> until that happens.
+
+Phase 4 has a stopping rule and Phase 3 does not. ADR-13 says plainly: if the
+PMI correlation misses `p < 0.05` after one re-check pass of wind correction and
+the baseline window, ship the honest null and stop. **Phase 3 has no equivalent
+sentence anywhere in the documentation.** If directional accuracy lands at 0.54
+with p = 0.08 — close enough to feel reachable, far enough to fail — nothing
+written down says whether to stop, retune, or reframe.
+
+That gap matters because of *when* it gets filled. A stopping rule written after
+you have a number is not a stopping rule; it is a rationalisation with a
+timestamp. ADR-13 exists precisely to prevent the Phase 4 version of that, and
+its reasoning transfers without modification. This is being written now, before
+the acquisition has run, specifically so that nobody is attached to a result
+when it is decided.
+
+**The proposal.**
+
+*One re-check pass* is permitted after a failing Phase 3 result, limited to:
+
+- the **feature set** in `model.build_features`, and
+- the **XGBoost hyperparameters** in `config/model_params.yaml` (`xgboost_params`,
+  ADR-31).
+
+*Fixed, and explicitly not re-adjudicated in response to a result:*
+
+- **The target definition** (ADR-32). Redefining what is being predicted after
+  seeing that it was predicted badly is not a re-check; it is a different
+  experiment wearing the first one's name.
+- **`test_start_date`.** The split boundary is pre-registered. Moving it to
+  reach an easier regime is the temporal-data equivalent of dropping
+  inconvenient observations, and `train_test_split_temporal` already refuses to
+  make an empty split disappear for the same reason.
+- **`min_directional_accuracy = 0.58`.** ADR-12 set the bar for narrative
+  reasons on top of statistical ones and stated that 55% "reads as noise to a
+  forecasting-literate interviewer". A bar lowered after a miss reads worse than
+  the miss.
+- **The three-way baseline comparison and the binomial test** (ADR-12). Beating
+  the random baseline while losing to persistence is a failure, not a partial
+  success, and it stays reported as such.
+
+*If the model still fails after that pass:* `MODEL_CARD.md` reports the failing
+numbers against all three baselines with the binomial p-value at the actual
+scored N, and **the project ships with a documented negative Phase 3 result.**
+
+**Why shipping a negative result is the right outcome rather than a
+disappointment.** The index and its external validation stand independently of
+whether it *forecasts*. CIAI is a nowcasting construct: Phase 2 asks whether it
+detects the COVID shutdown and every Lunar New Year, and Phase 4 asks whether it
+tracks or leads PMI. Both can succeed while a 7-day-ahead directional forecast
+fails, and that combination is neither contradictory nor embarrassing — it is
+the ordinary finding that a signal is informative about the present without
+being predictive of the near future. ADR-32 already notes the specific reason to
+expect difficulty here: with `h = 7` on daily data, consecutive targets share six
+of their seven daily increments, so persistence is a genuinely strong baseline
+and beating it is a real hurdle rather than a formality.
+
+For the stated purpose — a quantitative research portfolio piece — a documented
+negative result with a clean methodology is *more* defensible than a positive one
+obtained by iterating until the number cooperated. The second is the failure mode
+every reviewer of alternative-data work is trained to look for, and an
+unconstrained retune loop is exactly how a project arrives there without anyone
+deciding to.
+
+**Rejected alternatives.**
+
+*Unlimited retuning until the bar is cleared.* This is the status quo by
+omission, which is what makes writing it down urgent. With five features, two
+horizons, seven hyperparameters, and a directional metric on a few hundred rows,
+enough passes will eventually clear 0.58 on the test set by chance alone — and
+nothing in the artifact would record how many were tried. It converts the held-out
+set into a training set one attempt at a time.
+
+*A held-out validation split for tuning, leaving the test set untouched.* This is
+the textbook-correct answer and it was seriously considered. It is rejected here
+on grounds of sample size, not principle: carving a third split out of a test set
+that starts in 2023 leaves too few rows for either half to support a binomial
+test at `p < 0.01`. Revisit this if the acquisition window extends far enough
+that a three-way split leaves a viable N — that condition, not a preference,
+is what would reopen it.
+
+*No re-check pass at all — one shot, then stop.* Rejected as too strict to be
+credible. A first Phase 3 run can fail for reasons that are plainly mechanical
+rather than substantive: a feature that is constant on real data, or
+hyperparameters tuned against nothing. One pass to address that is ordinary
+diligence. Two is where it stops being diligence.
