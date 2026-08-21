@@ -55,7 +55,7 @@ Rationale for why the correction step operates on the anomaly rather than raw NO
 
 ```
 data/raw/*.nc  (immutable)
-  → data/processed/no2_daily.parquet          (Phase 1)
+  → data/processed/no2_partials.parquet → no2_daily.parquet          (Phase 1)
     → data/processed/anomaly_daily.parquet     (Phase 2, per-ROI)
     → data/processed/ciai_daily.parquet        (Phase 2, composite)
       → outputs/models/xgb_t7.pkl, xgb_t14.pkl (Phase 3)

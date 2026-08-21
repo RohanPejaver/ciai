@@ -31,7 +31,7 @@ Defined in `config/roi_definitions.yaml`. Reproduced here for fast context.
 
 - **`roi: dict`** — mirrors `roi_definitions.yaml` and the ROI table above exactly: `{"id": str, "name": str, "min_lon": float, "min_lat": float, "max_lon": float, "max_lat": float, "primary_sector": str}`. This is the only shape passed as `roi` anywhere in `src/` — see [module_specifications.md](module_specifications.md) for every function that takes it.
 - **Date strings** — every `date`, `date_start`, `date_end` parameter typed as `str` in [module_specifications.md](module_specifications.md) is `"YYYY-MM-DD"`, UTC. Once loaded into a DataFrame, dates are `pandas.Timestamp` per [coding_standards.md](coding_standards.md)'s Data rules.
-- **`scene: dict`** — one Sentinel-5P product, as returned by `acquisition.query_scenes` and consumed by `acquisition.download_scene`: `{"id": str, "name": str, "date": str, "download_url": str}`. `id` is the CDSE product UUID, `name` the product filename (which is also the local filename under `data/raw/`), `date` the UTC sensing-start date in `"YYYY-MM-DD"` form, `download_url` the CDSE OData endpoint serving the bytes.
+- **`scene: dict`** — one Sentinel-5P product, as returned by `acquisition.query_scenes` and consumed by `acquisition.download_scene`: `{"id": str, "name": str, "date": str, "download_url": str, "content_length": int}`. `id` is the CDSE product UUID, `name` the product filename (which is also the local filename under `data/raw/`), `date` the UTC sensing-start date in `"YYYY-MM-DD"` form, `download_url` the CDSE OData endpoint serving the bytes, and `content_length` the product's size in bytes from the catalogue — added by ADR-36 so a batch can be sized before it is downloaded. `content_length` is an *additional* field: `download_scene` neither needs nor requires it, so hand-built scene dicts remain valid.
 
 ## `config/model_params.yaml` Key Inventory
 
@@ -64,6 +64,8 @@ pmi_max_lag_months: 3                # validation.py
 pmi_significance_threshold: 0.05     # ADR-13
 pmi_preferred_significance: 0.01     # ADR-13
 cdse_rate_limit_per_hour: 100        # acquisition.py backoff pacing — external fact, may change
+acquisition_batch_scenes: 200        # ADR-36 — scenes per download/process/delete cycle
+acquisition_free_space_margin_gib: 100  # ADR-36 — headroom kept free beyond each batch
 acquisition_start_date: "2019-01-01"  # implementation_roadmap.md Phase 1 coverage floor
 ```
 

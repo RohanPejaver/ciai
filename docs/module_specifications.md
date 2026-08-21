@@ -173,6 +173,12 @@ def write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
 
 ## `src/raster.py`
 
+> Batched-acquisition helpers added by ADR-36 live in `src/acquisition.py`:
+> `load_manifest`, `record_acquired`, `unacquired`, `plan_batches`,
+> `batch_bytes`, `require_free_space`, `delete_batch_files`. The `scene`
+> contract gains `content_length` (an additional field, not a member of
+> `_SCENE_KEYS`, so `download_scene` does not require it).
+
 Read-path structure (group, swath geometry, qa_value scaling, date source) is
 settled in [architecture_decisions.md](architecture_decisions.md) ADR-18, and
 gap semantics in ADR-19. Both were confirmed against a real product on
@@ -235,6 +241,37 @@ def flag_and_interpolate_gaps(
     Synthesised rows carry no2_pixel_count=0 and qa_pass_rate=NaN, which
     excludes them from the CIAI composite; see ADR-19 for why that is intended.
     max_gap_interpolation_days comes from config — no default (ADR-14)."""
+
+def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
+    """Reduce a batch of scenes to ADDITIVE per-(date, roi_id) partials.
+    Emits sums, never means, so a batch can be processed and its .nc files
+    deleted before the next arrives without losing the ability to combine a
+    UTC date whose scenes straddle the boundary (ADR-36).
+    Unreadable scenes are logged and skipped, as before.
+    Schema: date, roi_id, no2_weighted_sum (float64), no2_pixel_count
+    (int64), qa_pass_count (int64), qa_total_count (int64)."""
+
+def append_partials(partials_df: pd.DataFrame, path: Path | None = None) -> Path:
+    """Append a batch's partials to no2_partials.parquet, atomically
+    (ADR-11). Read-concat-rewrite: parquet has no append, and the file is a
+    few MB against the ~2.5 TiB of scenes it summarises.
+    Must complete BEFORE the batch's .nc files are deleted — that ordering
+    is ADR-36's crash-safety contract."""
+
+def collapse_partials(
+    partials_df: pd.DataFrame,
+    *,
+    max_gap_interpolation_days: int,
+    dest: Path | None = None,
+) -> pd.DataFrame:
+    """Collapse accumulated partials into the documented daily table.
+    Sums partials per (date, roi_id) across every batch, then recovers
+    no2_mean = no2_weighted_sum / no2_pixel_count and
+    qa_pass_rate = qa_pass_count / qa_total_count — algebraically the same
+    quantity an unbatched run produces, differing only in float64 summation
+    order (ADR-36). Gap flagging, interpolation, the (date, roi_id)
+    uniqueness check and the atomic write are unchanged.
+    Schema: date, roi_id, no2_mean, no2_pixel_count, qa_pass_rate, gap."""
 
 def build_no2_daily(
     nc_paths: list[Path],

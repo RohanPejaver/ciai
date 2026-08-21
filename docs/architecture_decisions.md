@@ -42,6 +42,7 @@
 - [ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check](#adr-33-nbs-is-the-pre-registered-pmi-series-caixin-is-a-robustness-check)
 - [ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against](#adr-34-viz-input-contracts-the-plotly-map-api-and-what-self-contained-is-asserted-against)
 - [ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result **(PROPOSED)**](#adr-35-a-phase-3-stopping-rule--one-re-check-pass-then-ship-the-honest-result-proposed)
+- [ADR-36: Acquisition runs in bounded batches; raw scenes are transient and the manifest owns idempotency](#adr-36-acquisition-runs-in-bounded-batches-raw-scenes-are-transient-and-the-manifest-owns-idempotency)
 - [ADR-37: The coverage attribution key is `low_coverage_dates_all_unobserved`, not `..._all_interpolated`](#adr-37-the-coverage-attribution-key-is-low_coverage_dates_all_unobserved-not-_all_interpolated)
 - [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
 
@@ -120,6 +121,14 @@ Nearly every function in [module_specifications.md](module_specifications.md) ta
 `ROI.as_dict()` returns the `roi: dict` data contract from [configuration.md](configuration.md) verbatim, so the existing `roi: dict` signatures in [module_specifications.md](module_specifications.md) are unchanged by this decision — the dataclass is the loading and validation layer, not a new inter-module contract. Rejected alternative: a module-level singleton (`from config import PARAMS`). It reads more conveniently, but it makes every consuming function's dependency implicit and untestable without monkeypatching the module, which directly contradicts the explicit-parameter-passing rule this ADR exists to serve.
 
 **ADR-15: Acquisition downloads are `.part`-then-rename, rate limit is an explicit parameter, and only token expiry is fatal**
+> **Amended by ADR-36.** The idempotency *source of truth* moved from the
+> filesystem to `data/processed/acquired_scenes.parquet`. Under batching a
+> scene's `.nc` is deleted once it has been reduced to partials, so "already
+> present" stopped meaning "already acquired" — it came to mean "acquired very
+> recently, and not yet cleaned up". Resume keys on the manifest instead.
+> Everything else below stands: downloads are still atomic, still skip work
+> already done, and `acquisition.py` still holds no credentials.
+
 Implementing `acquisition.py` surfaced four questions the original spec left open. Each is settled here because each affects correctness of the ~20h resumable bulk download (see [data_pipeline.md](data_pipeline.md)), not just style.
 
 - **A partial `.nc` must never occupy the canonical path.** `download_scene` is idempotent by "does the file already exist" — that is the only thing making acquisition resumable across the Colab session resets ADR-07 acknowledges. If a session dies mid-stream and leaves a truncated `.nc` at the final path, the resume logic skips it *forever*, and `raster.open_nc` fails on it much later with a corrupt-file error that looks nothing like its cause. So downloads stream to `<name>.nc.part` in the destination directory and are promoted with `os.replace()` — the same temp-then-rename discipline ADR-11 mandates for parquet, applied for the same reason. A partial file is additionally rejected before promotion when the server sent a `Content-Length` that disagrees with the bytes written.
@@ -615,3 +624,106 @@ arrive as its own key with its own ADR — never folded into this one.
 This changes `summarize_coverage`'s documented return contract, so
 `module_specifications.md`, `data_pipeline.md`, notebook `02` § 6, ADR-23's
 prose, and `tests/test_signal.py` all move with it.
+
+**ADR-36: Acquisition runs in bounded batches; raw scenes are transient and the manifest owns idempotency**
+The full corpus is **4,511 scenes averaging 598 MB — 2,512 GiB, or 2.45 TiB** —
+measured from the live catalogue's own `ContentLength` values and cross-checked
+against the 597 MB/scene mean of the 88 pilot files on disk. The data volume has
+**792 GiB free**, and more storage is not available. Downloading the corpus and
+keeping it is not an option that exists.
+
+The observation that makes this tractable: **the pipeline is a reduction.**
+2.45 TiB of NetCDF becomes a few megabytes of parquet. Nothing downstream of
+`raster.py` ever reads a `.nc` file again. The raw scenes only need to exist
+long enough to be summarised, and CDSE — which is a permanent public archive
+with a stable OData catalogue — can serve as the archive of record instead of
+the local disk.
+
+**The decision: process in bounded batches of `acquisition_batch_scenes` (200),
+deleting each batch's raw files once they have been reduced.** 200 × 598 MB ≈
+117 GiB, which sits inside 792 GiB with room for the OS, the partials, and the
+`acquisition_free_space_margin_gib` (100) headroom the guard enforces before
+each batch starts.
+
+**The per-batch ordering is the crash-safety contract, and it is not
+negotiable:**
+
+1. Check free disk ≥ this batch's size + margin, sized from the catalogue's
+   **exact** `ContentLength` sum rather than a mean — the guard is only as good
+   as the number it compares against.
+2. Download the batch (`bulk_download`, behaviour unchanged).
+3. Reduce to additive partials.
+4. Append the partials, atomically.
+5. Record the scene IDs in the manifest, atomically.
+6. **Only then** delete the `.nc` files.
+
+A failure between 2 and 4 costs one batch of re-download. A failure after 4
+costs nothing. A failure after 6 is indistinguishable from success, which is
+what makes the run resumable across the 45–63 hours and multiple Colab sessions
+ADR-07 expects it to span. Deleting before recording would be the one ordering
+that can lose an observation permanently.
+
+**Additive partials are the technical core.** `build_no2_daily` consumed every
+scene at once, which batching breaks: a single UTC date's scenes can straddle a
+boundary, and the pixel-count-weighted mean must still come out right. So
+`raster.py` splits in two. `build_scene_partials` emits **sums, never means**:
+
+| Column | Meaning |
+|---|---|
+| `no2_weighted_sum` | Σ(scene ROI mean × scene ROI pixel count) |
+| `no2_pixel_count` | Σ pixels surviving QA |
+| `qa_pass_count` | Σ pixels passing QA |
+| `qa_total_count` | Σ in-ROI pixels considered |
+
+Every column is additive, so partials from different batches combine by
+summation, and `collapse_partials` reconstructs
+`no2_mean = no2_weighted_sum / no2_pixel_count` and
+`qa_pass_rate = qa_pass_count / qa_total_count`. This is **algebraically the
+same quantity** as the unbatched weighted mean, not an approximation of it.
+
+`no2_pixel_count` and `qa_pass_count` are currently the *same* number — pixels
+surviving the QA mask serve as both the mean's weight and the QA numerator.
+They are kept as separate columns because they are separate concepts, and a
+future change to either definition should not silently move the other.
+
+**The equivalence is tested, not asserted.** `tests/test_raster.py` processes a
+fixture set as one batch and as three, with a UTC date deliberately straddling a
+boundary, and compares with `assert_frame_equal(rtol=1e-12)`. The tolerance is
+deliberate and not a weakening: float64 addition is not associative, so a
+different summation order changes the last bits. A strict `==` would fail on
+correct code, and a test that fails on correct code teaches nothing. A companion
+test guards the fixture itself, so the straddling date cannot quietly stop
+straddling and leave the equivalence test proving nothing.
+
+`build_no2_daily` survives as a thin wrapper over
+`collapse_partials(build_scene_partials(...))`. That is deliberate: **all 67
+pre-existing `test_raster.py` tests pass unchanged**, which is the cheapest
+available proof that the semantics did not move.
+
+**Idempotency moves to a manifest.** ADR-15 defined resume as "already-present
+files are skipped". Once files are deleted after processing, presence means the
+opposite of what it used to, and a naive resumed run would re-download all 2.45
+TiB. `data/processed/acquired_scenes.parquet` records `scene_id, name, date,
+content_length, processed_at`, and resume skips any scene whose ID appears
+there **regardless of whether its `.nc` still exists**. ADR-15 is amended
+above rather than left to be silently contradicted.
+
+**The `scene` contract gains `content_length`.** Step 1 cannot size a batch
+without it. It is an *additional* field rather than a member of `_SCENE_KEYS`,
+so `download_scene` neither needs nor requires it and hand-built scene dicts
+stay valid. `_to_scene` raises if the catalogue omits it, matching the existing
+loud-on-missing-field rule: a silently absent size would defeat the free-space
+guard, which is the one thing standing between this design and a full volume.
+
+Rejected alternatives. **Narrowing the ROI set or the date window** — it fits,
+but it buys space by deleting the study, and ADR-03 already settled 4 ROIs while
+ADR-10 needs the full history for the baselines. **Streaming each scene into
+memory without touching disk** — attractive, but `open_nc` is built on
+`xarray`/netCDF4 file access, ~600 MB per scene is a lot to hold, and a
+transport hiccup mid-parse would lose work that a file on disk survives.
+**Buying storage** — not available, which is the constraint that started this.
+
+**This design has never been exercised against the live API.** Every part of it
+is unit-tested against stubs and `tmp_path` fixtures, and not one scene has been
+downloaded or deleted. B7 is resolved *in design*; it is unproven *in practice*
+until the first real batch runs.

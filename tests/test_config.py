@@ -57,6 +57,8 @@ def test_shipped_model_params_match_documented_inventory() -> None:
         pmi_significance_threshold=0.05,
         pmi_preferred_significance=0.01,
         cdse_rate_limit_per_hour=100,
+        acquisition_batch_scenes=200,
+        acquisition_free_space_margin_gib=100,
         acquisition_start_date="2019-01-01",
     )
 
@@ -177,6 +179,9 @@ def test_malformed_yaml_raises_config_error(tmp_path: Path) -> None:
         ("lag_days", [7, 0]),
         ("lag_days", [7, -14]),
         ("lag_days", 7),  # scalar, not a list
+        ("acquisition_batch_scenes", 0),
+        ("acquisition_batch_scenes", -1),
+        ("acquisition_batch_scenes", 2.5),
         ("rolling_min_periods_fraction", 0.0),  # 0 disables the guard entirely
         ("rolling_min_periods_fraction", 1.5),
         ("rolling_min_periods_fraction", "0.5"),

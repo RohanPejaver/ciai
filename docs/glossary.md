@@ -21,6 +21,7 @@ A–C · D–L · M–P · Q–Z (alphabetical, no separate sections — table b
 | Boundary layer height | [architecture_decisions.md](architecture_decisions.md) ADR-04 |
 | CDS (Climate Data Store) | [module_specifications.md](module_specifications.md) `src/auth.py`, `src/correction.py` |
 | CDSE (Copernicus Data Space Ecosystem) | [module_specifications.md](module_specifications.md) `src/acquisition.py`; rate limit in [data_pipeline.md](data_pipeline.md) |
+| Collapse (partials → daily) | [architecture_decisions.md](architecture_decisions.md) ADR-36; function in [module_specifications.md](module_specifications.md) `raster.collapse_partials` |
 | CIAI score | [module_specifications.md](module_specifications.md) `signal.build_ciai_score`; weighting rule in [architecture_decisions.md](architecture_decisions.md) ADR-09 |
 | Directional accuracy | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.evaluate_directional_accuracy` |
 | ERA5 | [architecture_decisions.md](architecture_decisions.md) ADR-04 |
@@ -34,9 +35,11 @@ A–C · D–L · M–P · Q–Z (alphabetical, no separate sections — table b
 | LNY (Lunar New Year) | [architecture_decisions.md](architecture_decisions.md) ADR-05 |
 | `low_confidence_baseline` | [architecture_decisions.md](architecture_decisions.md) ADR-10; schema in [data_pipeline.md](data_pipeline.md) |
 | `low_coverage` | [architecture_decisions.md](architecture_decisions.md) ADR-09 |
+| Manifest (`acquired_scenes.parquet`) | [architecture_decisions.md](architecture_decisions.md) ADR-36, amending ADR-15; schema in [data_pipeline.md](data_pipeline.md) |
 | May Day | [architecture_decisions.md](architecture_decisions.md) ADR-05 |
 | MODEL_CARD.md | [machine_learning.md](machine_learning.md) |
 | OFFL (Offline product) | [architecture_decisions.md](architecture_decisions.md) ADR-08 |
+| Partials (`no2_partials.parquet`) | [architecture_decisions.md](architecture_decisions.md) ADR-36; schema in [data_pipeline.md](data_pipeline.md) |
 | Persistence baseline | [architecture_decisions.md](architecture_decisions.md) ADR-12; function in [module_specifications.md](module_specifications.md) `model.compute_persistence_baseline` |
 | PMI (NBS / Caixin) | [module_specifications.md](module_specifications.md) `validation.load_pmi`; usage in [validation.md](validation.md); which series gates in [architecture_decisions.md](architecture_decisions.md) ADR-33 |
 | Pre-registered series (PMI) | [architecture_decisions.md](architecture_decisions.md) ADR-33; methodology in [validation.md](validation.md) |

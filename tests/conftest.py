@@ -40,6 +40,8 @@ VALID_MODEL_PARAMS: dict[str, Any] = {
     "pmi_significance_threshold": 0.05,
     "pmi_preferred_significance": 0.01,
     "cdse_rate_limit_per_hour": 100,
+    "acquisition_batch_scenes": 200,
+    "acquisition_free_space_margin_gib": 100,
     "acquisition_start_date": "2019-01-01",
 }
 

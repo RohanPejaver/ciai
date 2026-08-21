@@ -41,11 +41,25 @@ RPRO_NAME = "S5P_RPRO_L2__NO2____20190101T041200_0003.nc"
 NRTI_NAME = "S5P_NRTI_L2__NO2____20190101T041200_0002.nc"
 
 
+# A real S5P NO2 product is ~598 MB; the exact value only has to be an int.
+_CONTENT_LENGTH = 598_000_000
+
+
 def _entry(
-    product_id: str, name: str, start: str = "2019-01-01T04:12:00.000000Z"
+    product_id: str,
+    name: str,
+    start: str = "2019-01-01T04:12:00.000000Z",
+    content_length: int | None = _CONTENT_LENGTH,
 ) -> dict:
-    """One OData product entry, shaped as the live catalogue returns it."""
-    return {"Id": product_id, "Name": name, "ContentDate": {"Start": start}}
+    """One OData product entry, shaped as the live catalogue returns it.
+
+    ContentLength is part of every live response and batched acquisition sizes
+    each batch from it before downloading (ADR-36), so the fixture carries it.
+    """
+    entry = {"Id": product_id, "Name": name, "ContentDate": {"Start": start}}
+    if content_length is not None:
+        entry["ContentLength"] = content_length
+    return entry
 
 
 def _page(entries: list[dict], next_link: str | None = None) -> dict:
@@ -149,6 +163,9 @@ def test_query_returns_scenes_in_the_contract_shape(
             "name": OFFL_NAME,
             "date": "2019-01-01",
             "download_url": acquisition.CDSE_DOWNLOAD_URL_TEMPLATE.format(id="p1"),
+            # Added by ADR-36 so a batch can be sized before it is downloaded.
+            # Not in _SCENE_KEYS: download_scene does not require it.
+            "content_length": _CONTENT_LENGTH,
         }
     ]
 
@@ -354,12 +371,23 @@ def test_query_rejects_the_old_resto_response_shape(
 @pytest.mark.parametrize(
     "entry",
     [
-        {"Name": OFFL_NAME, "ContentDate": {"Start": "2019-01-01T00:00:00.000000Z"}},
-        {"Id": "p1", "ContentDate": {"Start": "2019-01-01T00:00:00.000000Z"}},
+        {
+            "Name": OFFL_NAME,
+            "ContentDate": {"Start": "2019-01-01T00:00:00.000000Z"},
+            "ContentLength": _CONTENT_LENGTH,
+        },
+        {
+            "Id": "p1",
+            "ContentDate": {"Start": "2019-01-01T00:00:00.000000Z"},
+            "ContentLength": _CONTENT_LENGTH,
+        },
         {"Id": "p1", "Name": OFFL_NAME},
         {"Id": "p1", "Name": OFFL_NAME, "ContentDate": {}},
         {"Id": "p1", "Name": OFFL_NAME, "ContentDate": {"Start": "nonsense-x"}},
         {"Id": "p1", "Name": OFFL_NAME, "ContentDate": "2019-01-01"},
+        # No ContentLength: batching cannot size the batch without it (ADR-36).
+        _entry("p1", OFFL_NAME, content_length=None),
+        {**_entry("p1", OFFL_NAME), "ContentLength": "598000000"},
     ],
 )
 def test_query_fails_loudly_on_an_unusable_entry(
@@ -760,3 +788,119 @@ def test_bulk_reauth_allowance_resets_after_a_success(
 
     assert len(saved) == 3
     assert len(provider_calls) > acquisition._MAX_REAUTHENTICATIONS - 1
+
+
+# --- ADR-36: manifest, batching, and the free-space guard --------------------
+
+
+def _batch_scene(index: int, *, size: int = _CONTENT_LENGTH) -> dict:
+    return {
+        "id": f"p{index}",
+        "name": f"S5P_OFFL_L2__NO2____{index:04d}.nc",
+        "date": "2019-01-01",
+        "download_url": f"https://example.invalid/{index}",
+        "content_length": size,
+    }
+
+
+def test_an_absent_manifest_reads_as_empty_not_as_an_error(tmp_path: Path) -> None:
+    # The correct state before the first batch.
+    manifest = acquisition.load_manifest(tmp_path / "absent.parquet")
+    assert manifest.empty
+    assert list(manifest.columns) == list(acquisition.MANIFEST_COLUMNS)
+
+
+def test_recorded_scenes_are_skipped_even_after_their_files_are_deleted(
+    tmp_path: Path,
+) -> None:
+    """The whole reason the manifest exists (ADR-15 as amended by ADR-36).
+
+    Resume keys on the manifest, never on file presence — under batching the
+    ``.nc`` is deleted as soon as it has been reduced, so presence would mean
+    "acquired very recently" rather than "not yet acquired", and a resumed run
+    would re-download the entire corpus.
+    """
+    dest = tmp_path / "manifest.parquet"
+    scenes = [_batch_scene(i) for i in range(5)]
+    acquisition.record_acquired(scenes[:3], dest)
+
+    # No .nc file exists anywhere; the manifest alone must drive the decision.
+    remaining = acquisition.unacquired(scenes, acquisition.load_manifest(dest))
+    assert [s["id"] for s in remaining] == ["p3", "p4"]
+
+
+def test_the_manifest_accumulates_across_batches_without_duplicating(
+    tmp_path: Path,
+) -> None:
+    dest = tmp_path / "manifest.parquet"
+    scenes = [_batch_scene(i) for i in range(4)]
+    acquisition.record_acquired(scenes[:2], dest)
+    acquisition.record_acquired(scenes[1:], dest)  # p1 overlaps
+
+    manifest = acquisition.load_manifest(dest)
+    assert len(manifest) == 4
+    assert sorted(manifest["scene_id"]) == ["p0", "p1", "p2", "p3"]
+    assert list(tmp_path.rglob("*.tmp")) == []
+
+
+def test_batches_preserve_order_and_the_last_may_be_short() -> None:
+    scenes = [_batch_scene(i) for i in range(7)]
+    batches = acquisition.plan_batches(scenes, 3)
+    assert [len(b) for b in batches] == [3, 3, 1]
+    assert [s["id"] for s in batches[0]] == ["p0", "p1", "p2"]
+
+
+@pytest.mark.parametrize("size", [0, -1, 2.5, True])
+def test_an_invalid_batch_size_raises(size: object) -> None:
+    with pytest.raises(ValueError, match="batch_size"):
+        acquisition.plan_batches([_batch_scene(0)], size)  # type: ignore[arg-type]
+
+
+def test_batch_bytes_sums_exact_catalogue_sizes_not_a_mean() -> None:
+    scenes = [
+        _batch_scene(0, size=100),
+        _batch_scene(1, size=250),
+        _batch_scene(2, size=7),
+    ]
+    assert acquisition.batch_bytes(scenes) == 357
+
+
+def test_a_batch_that_would_not_fit_refuses_to_start(tmp_path: Path) -> None:
+    # An enormous margin stands in for a nearly-full volume without needing one.
+    huge_margin = 1 << 60
+    with pytest.raises(OSError, match="will not fit"):
+        acquisition.require_free_space(
+            [_batch_scene(0)], tmp_path / "raw", margin_bytes=huge_margin
+        )
+
+
+def test_a_batch_that_fits_returns_the_free_space(tmp_path: Path) -> None:
+    free = acquisition.require_free_space(
+        [_batch_scene(0, size=1)], tmp_path / "raw", margin_bytes=0
+    )
+    assert free > 0
+    assert (tmp_path / "raw").is_dir()
+
+
+@pytest.mark.parametrize("margin", [-1, 2.5, True])
+def test_an_invalid_margin_raises(tmp_path: Path, margin: object) -> None:
+    with pytest.raises(ValueError, match="margin_bytes"):
+        acquisition.require_free_space(
+            [_batch_scene(0)], tmp_path, margin_bytes=margin  # type: ignore[arg-type]
+        )
+
+
+def test_deleting_a_batch_reports_the_bytes_it_reclaimed(tmp_path: Path) -> None:
+    scenes = [_batch_scene(i) for i in range(3)]
+    for scene in scenes:
+        (tmp_path / scene["name"]).write_bytes(b"x" * 1000)
+
+    freed = acquisition.delete_batch_files(scenes, tmp_path)
+
+    assert freed == 3000
+    assert not any((tmp_path / s["name"]).exists() for s in scenes)
+
+
+def test_deleting_an_already_absent_file_is_not_an_error(tmp_path: Path) -> None:
+    # A resumed run may have deleted the batch already.
+    assert acquisition.delete_batch_files([_batch_scene(0)], tmp_path) == 0

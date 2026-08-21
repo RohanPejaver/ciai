@@ -135,6 +135,8 @@ class ModelParams:
     pmi_significance_threshold: float
     pmi_preferred_significance: float
     cdse_rate_limit_per_hour: int
+    acquisition_batch_scenes: int
+    acquisition_free_space_margin_gib: int
     acquisition_start_date: str
 
 
@@ -163,6 +165,8 @@ _POSITIVE_INT_KEYS = frozenset(
         "pmi_max_lag_months",
         "cdse_rate_limit_per_hour",
         "min_wind_correction_observations",
+        "acquisition_batch_scenes",
+        "acquisition_free_space_margin_gib",
     }
 )
 _POSITIVE_INT_LIST_KEYS = frozenset(

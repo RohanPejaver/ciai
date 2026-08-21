@@ -19,13 +19,18 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import requests
+
+from src.config import PROJECT_ROOT
+from src.io_utils import write_parquet_atomic
 
 LOGGER = logging.getLogger(__name__)
 
@@ -554,6 +559,204 @@ def _fetch_catalogue_page(
     return entries, next_link if isinstance(next_link, str) and next_link else None
 
 
+MANIFEST_COLUMNS = (
+    "scene_id",
+    "name",
+    "date",
+    "content_length",
+    "processed_at",
+)
+
+DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "data" / "processed" / "acquired_scenes.parquet"
+
+
+def load_manifest(path: Path | None = None) -> pd.DataFrame:
+    """Read the acquired-scene manifest, or an empty frame if none exists.
+
+    ADR-15 originally defined idempotent resume as "already-present files are
+    skipped". Under ADR-36 a scene's ``.nc`` is deleted once it has been
+    reduced to partials, so file presence no longer means "not yet acquired" —
+    it means "acquired very recently". This manifest is the replacement source
+    of truth, and without it a resumed run would re-download the entire corpus.
+
+    Args:
+        path: Manifest location, defaulting to
+            ``data/processed/acquired_scenes.parquet``.
+
+    Returns:
+        A frame with :data:`MANIFEST_COLUMNS`; empty when the file is absent,
+        which is the correct state before the first batch.
+    """
+    resolved = DEFAULT_MANIFEST_PATH if path is None else path
+    if not resolved.exists():
+        return pd.DataFrame(
+            {name: pd.Series(dtype="object") for name in MANIFEST_COLUMNS}
+        )
+    return pd.read_parquet(resolved)
+
+
+def record_acquired(scenes: list[dict], path: Path | None = None) -> Path:
+    """Append scenes to the manifest, atomically.
+
+    Step 5 of ADR-36's per-batch ordering. It must complete **before** the
+    batch's ``.nc`` files are deleted: a crash between the two costs one batch
+    of re-download, whereas deleting first and crashing would lose the record
+    that the scenes were ever fetched.
+
+    Args:
+        scenes: Scene dicts just reduced to partials.
+        path: Manifest location, defaulting to the canonical path.
+
+    Returns:
+        The path written.
+    """
+    now = pd.Timestamp(datetime.now(timezone.utc)).tz_localize(None)
+    incoming = pd.DataFrame(
+        [
+            {
+                "scene_id": scene["id"],
+                "name": scene["name"],
+                "date": pd.Timestamp(scene["date"]),
+                "content_length": int(scene.get("content_length", 0)),
+                "processed_at": now,
+            }
+            for scene in scenes
+        ],
+        columns=list(MANIFEST_COLUMNS),
+    )
+
+    resolved = DEFAULT_MANIFEST_PATH if path is None else path
+    existing = load_manifest(resolved)
+    combined = (
+        incoming
+        if existing.empty
+        else pd.concat([existing, incoming], ignore_index=True)
+    )
+    combined = combined.drop_duplicates(subset=["scene_id"], keep="first")
+    write_parquet_atomic(combined, resolved)
+    LOGGER.info("Manifest: +%d scenes, %d total recorded", len(incoming), len(combined))
+    return resolved
+
+
+def unacquired(scenes: list[dict], manifest: pd.DataFrame) -> list[dict]:
+    """Return the scenes not yet recorded in the manifest, in input order.
+
+    Keyed on ``scene_id``, never on file presence — that is the whole point of
+    the manifest (ADR-15 as amended by ADR-36).
+
+    Args:
+        scenes: Candidate scenes, typically from :func:`query_scenes`.
+        manifest: Output of :func:`load_manifest`.
+
+    Returns:
+        The subset still to be downloaded and reduced.
+    """
+    done = set() if manifest.empty else set(manifest["scene_id"].astype(str))
+    return [scene for scene in scenes if scene["id"] not in done]
+
+
+def plan_batches(scenes: list[dict], batch_size: int) -> list[list[dict]]:
+    """Split scenes into fixed-size batches, preserving order.
+
+    Args:
+        scenes: Scenes to process, typically the output of :func:`unacquired`.
+        batch_size: ``acquisition_batch_scenes`` from config. Required, no
+            default (ADR-14).
+
+    Returns:
+        A list of batches; the last may be shorter.
+
+    Raises:
+        ValueError: If ``batch_size`` is not a positive integer.
+    """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+        raise ValueError(f"batch_size must be an integer, got {batch_size!r}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size!r}")
+    return [scenes[i : i + batch_size] for i in range(0, len(scenes), batch_size)]
+
+
+def batch_bytes(scenes: list[dict]) -> int:
+    """Sum a batch's exact catalogue sizes.
+
+    Uses each scene's ``content_length`` from the catalogue rather than a mean
+    scene size: exact per-product figures are already available, and the
+    free-space guard is only as trustworthy as the number it compares against.
+    """
+    return int(sum(int(scene.get("content_length", 0)) for scene in scenes))
+
+
+def require_free_space(scenes: list[dict], dest_dir: Path, *, margin_bytes: int) -> int:
+    """Assert the volume can hold this batch plus a margin, or refuse to start.
+
+    The corpus is ~2.45 TiB against far less free space, so filling the volume
+    is the expected failure mode rather than a remote one, and a disk-full
+    error part-way through a 45-hour run is both destructive and hard to
+    unpick (ADR-36).
+
+    Args:
+        scenes: The batch about to be downloaded.
+        dest_dir: Directory the scenes land in; its filesystem is measured.
+        margin_bytes: Headroom to keep free beyond the batch itself, from
+            ``acquisition_free_space_margin_gib`` in config. Required and
+            keyword-only, no default (ADR-14).
+
+    Returns:
+        Free bytes remaining on the volume.
+
+    Raises:
+        ValueError: If ``margin_bytes`` is negative.
+        OSError: If the batch plus the margin would not fit, naming all three
+            figures.
+    """
+    if isinstance(margin_bytes, bool) or not isinstance(margin_bytes, int):
+        raise ValueError(f"margin_bytes must be an integer, got {margin_bytes!r}")
+    if margin_bytes < 0:
+        raise ValueError(f"margin_bytes must not be negative, got {margin_bytes!r}")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    free = int(shutil.disk_usage(dest_dir).free)
+    needed = batch_bytes(scenes) + margin_bytes
+    if free < needed:
+        gib = 1024**3
+        raise OSError(
+            f"Refusing to start a batch that will not fit: {len(scenes)} scenes "
+            f"need {batch_bytes(scenes)/gib:.1f} GiB plus a "
+            f"{margin_bytes/gib:.1f} GiB margin = {needed/gib:.1f} GiB, but only "
+            f"{free/gib:.1f} GiB is free on {dest_dir}. Free space or reduce "
+            "acquisition_batch_scenes."
+        )
+    return free
+
+
+def delete_batch_files(scenes: list[dict], dest_dir: Path) -> int:
+    """Delete a processed batch's ``.nc`` files and report the bytes freed.
+
+    Step 6 of ADR-36's ordering, and it runs **last**: only after the partials
+    and the manifest are both safely on disk. Raw scenes are transient under
+    ADR-36, with CDSE as the archive of record — they remain immutable while
+    present, which is unchanged.
+
+    Args:
+        scenes: The batch just reduced and recorded.
+        dest_dir: Directory holding the ``.nc`` files.
+
+    Returns:
+        Bytes reclaimed. A scene whose file is already gone contributes zero
+        rather than raising: a resumed run may have deleted it already.
+    """
+    freed = 0
+    for scene in scenes:
+        target = dest_dir / scene["name"]
+        if target.exists():
+            freed += target.stat().st_size
+            target.unlink()
+    LOGGER.info(
+        "Deleted %d scene file(s), reclaiming %.1f GiB", len(scenes), freed / 1024**3
+    )
+    return freed
+
+
 def _to_scene(entry: dict) -> dict:
     """Convert one OData product entry into the ``scene`` contract.
 
@@ -587,11 +790,22 @@ def _to_scene(entry: dict) -> dict:
     date = start[:10]
     _parse_date(date, f"ContentDate.Start of product {product_id}", error=RuntimeError)
 
+    content_length = entry.get("ContentLength")
+    if not isinstance(content_length, int) or isinstance(content_length, bool):
+        raise RuntimeError(
+            f"CDSE product {product_id} has no integer ContentLength. Batched "
+            "acquisition sizes each batch from this field before downloading "
+            "it (ADR-36); guessing would defeat the free-space guard."
+        )
+
     return {
         "id": product_id,
         "name": name,
         "date": date,
         "download_url": CDSE_DOWNLOAD_URL_TEMPLATE.format(id=product_id),
+        # Additive extra, not part of _SCENE_KEYS: download_scene neither needs
+        # nor requires it, so scenes built by hand stay valid (ADR-36).
+        "content_length": content_length,
     }
 
 

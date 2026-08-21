@@ -27,6 +27,10 @@ from src.raster import (
     build_no2_daily,
     clip_to_roi,
     extract_roi_mean,
+    PARTIALS_COLUMNS,
+    append_partials,
+    build_scene_partials,
+    collapse_partials,
     flag_and_interpolate_gaps,
     open_nc,
 )
@@ -767,3 +771,168 @@ def test_build_leaves_a_prior_parquet_intact_when_the_write_fails(
     monkeypatch.undo()
     pd.testing.assert_frame_equal(pd.read_parquet(dest), first)
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+# --- ADR-36: batched partials collapse to the same table as an unbatched run --
+
+
+def _batch_fixture(tmp_path: Path) -> list[Path]:
+    """Six scenes over three UTC dates, two scenes per date.
+
+    2019-01-03 is the straddling date: its two scenes land in different batches
+    under the 3-batch split below, which is precisely the case that breaks a
+    naive per-batch mean.
+    """
+    spec = [
+        ("a", "2019-01-02T03:21:33Z", [2.0e-4, 8.0e-4], [0.9, 0.4]),
+        ("b", "2019-01-02T05:02:11Z", [3.0e-4, 7.0e-4], [0.8, 0.5]),
+        ("c", "2019-01-03T03:10:00Z", [4.0e-4, 6.0e-4], [0.95, 0.3]),
+        ("d", "2019-01-03T04:55:00Z", [5.0e-4, 9.0e-4], [0.85, 0.2]),
+        ("e", "2019-01-04T03:30:00Z", [1.0e-4, 2.5e-4], [0.99, 0.6]),
+        ("f", "2019-01-04T05:15:00Z", [6.0e-4, 3.5e-4], [0.77, 0.45]),
+    ]
+    paths = []
+    for tag, start, no2, qa in spec:
+        paths.append(
+            write_scene(
+                tmp_path / f"S5P_OFFL_{tag}.nc",
+                lons=[INSIDE_LON, INSIDE_LON, OUTSIDE_LON],
+                lats=[INSIDE_LAT, INSIDE_LAT, OUTSIDE_LAT],
+                no2=[*no2, 5.0e-4],
+                qa=[*qa, 0.99],
+                coverage_start=start,
+            )
+        )
+    return paths
+
+
+def test_batched_partials_collapse_to_the_unbatched_table(tmp_path: Path) -> None:
+    """The claim ADR-36 rests on, stated as a test.
+
+    Without this, batching is an assertion rather than a guarantee. Compared
+    with ``rtol=1e-12`` rather than ``==``: float64 addition is not
+    associative, so summing in a different order changes the last bits. That
+    difference is expected and is not a design failure — a strict equality
+    check here would fail on correct code.
+    """
+    scenes = _batch_fixture(tmp_path)
+
+    one_shot = collapse_partials(
+        build_scene_partials(scenes, ROIS),
+        max_gap_interpolation_days=3,
+        dest=tmp_path / "one.parquet",
+    )
+
+    # Three batches of two, splitting 2019-01-03's two scenes across a boundary.
+    accumulated = pd.concat(
+        [build_scene_partials(scenes[i : i + 2], ROIS) for i in (0, 2, 4)],
+        ignore_index=True,
+    )
+    batched = collapse_partials(
+        accumulated,
+        max_gap_interpolation_days=3,
+        dest=tmp_path / "three.parquet",
+    )
+
+    pd.testing.assert_frame_equal(one_shot, batched, rtol=1e-12)
+
+
+def test_a_straddling_date_is_the_case_that_would_break_a_naive_split(
+    tmp_path: Path,
+) -> None:
+    # Guards the fixture itself: if 2019-01-03 ever stopped being split across
+    # two batches, the test above would still pass while proving nothing.
+    scenes = _batch_fixture(tmp_path)
+    first = build_scene_partials(scenes[2:3], ROIS)
+    second = build_scene_partials(scenes[3:4], ROIS)
+    straddle = pd.Timestamp("2019-01-03")
+    assert straddle in set(first["date"])
+    assert straddle in set(second["date"])
+    # And each half alone carries only part of the day's pixels.
+    combined = build_scene_partials(scenes[2:4], ROIS)
+    assert int(
+        combined.loc[combined["date"] == straddle, "no2_pixel_count"].iloc[0]
+    ) > int(first.loc[first["date"] == straddle, "no2_pixel_count"].iloc[0])
+
+
+def test_partials_are_additive_across_batches(tmp_path: Path) -> None:
+    scenes = _batch_fixture(tmp_path)
+    whole = build_scene_partials(scenes, ROIS)
+    halves = pd.concat(
+        [
+            build_scene_partials(scenes[:3], ROIS),
+            build_scene_partials(scenes[3:], ROIS),
+        ],
+        ignore_index=True,
+    )
+    regrouped = (
+        halves.groupby(["date", "roi_id"], sort=True)[
+            ["no2_weighted_sum", "no2_pixel_count", "qa_pass_count", "qa_total_count"]
+        ]
+        .sum()
+        .reset_index()
+    )
+    pd.testing.assert_frame_equal(
+        whole.reset_index(drop=True), regrouped[list(PARTIALS_COLUMNS)], rtol=1e-12
+    )
+
+
+def test_partials_carry_the_documented_columns(tmp_path: Path) -> None:
+    partials = build_scene_partials(_batch_fixture(tmp_path), ROIS)
+    assert list(partials.columns) == list(PARTIALS_COLUMNS)
+    assert not partials.empty
+
+
+def test_append_partials_accumulates_atomically(tmp_path: Path) -> None:
+    scenes = _batch_fixture(tmp_path)
+    dest = tmp_path / "processed" / "no2_partials.parquet"
+
+    append_partials(build_scene_partials(scenes[:2], ROIS), dest)
+    first_len = len(pd.read_parquet(dest))
+    append_partials(build_scene_partials(scenes[2:], ROIS), dest)
+
+    stored = pd.read_parquet(dest)
+    assert len(stored) > first_len
+    assert list(stored.columns) == list(PARTIALS_COLUMNS)
+    assert list(tmp_path.rglob("*.tmp")) == []
+
+
+def test_collapsing_appended_partials_matches_the_unbatched_table(
+    tmp_path: Path,
+) -> None:
+    # The end-to-end shape of the real loop: append per batch, collapse once.
+    scenes = _batch_fixture(tmp_path)
+    dest = tmp_path / "no2_partials.parquet"
+    for start in (0, 2, 4):
+        append_partials(build_scene_partials(scenes[start : start + 2], ROIS), dest)
+
+    via_disk = collapse_partials(
+        pd.read_parquet(dest),
+        max_gap_interpolation_days=3,
+        dest=tmp_path / "via_disk.parquet",
+    )
+    one_shot = build_no2_daily(
+        scenes, ROIS, max_gap_interpolation_days=3, dest=tmp_path / "one.parquet"
+    )
+    pd.testing.assert_frame_equal(one_shot, via_disk, rtol=1e-12)
+
+
+def test_empty_partials_collapse_without_error(tmp_path: Path) -> None:
+    empty = build_scene_partials([], ROIS)
+    out = collapse_partials(
+        empty, max_gap_interpolation_days=3, dest=tmp_path / "empty.parquet"
+    )
+    assert out.empty
+
+
+@pytest.mark.parametrize("dropped", ["no2_weighted_sum", "qa_total_count"])
+def test_collapse_rejects_a_partials_frame_missing_a_column(
+    tmp_path: Path, dropped: str
+) -> None:
+    partials = build_scene_partials(_batch_fixture(tmp_path), ROIS)
+    with pytest.raises(ValueError, match=dropped):
+        collapse_partials(
+            partials.drop(columns=[dropped]),
+            max_gap_interpolation_days=3,
+            dest=tmp_path / "x.parquet",
+        )

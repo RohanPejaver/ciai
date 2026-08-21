@@ -45,4 +45,6 @@ pmi_max_lag_months: 3                # validation.py
 pmi_significance_threshold: 0.05     # ADR-13
 pmi_preferred_significance: 0.01     # ADR-13
 cdse_rate_limit_per_hour: 100        # acquisition.py backoff pacing — external fact, may change
+acquisition_batch_scenes: 200        # ADR-36 — scenes per download/process/delete cycle
+acquisition_free_space_margin_gib: 100  # ADR-36 — headroom kept free beyond each batch
 acquisition_start_date: "2019-01-01"  # implementation_roadmap.md Phase 1 coverage floor

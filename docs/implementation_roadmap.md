@@ -31,7 +31,9 @@ A phase is done when **all** items are checked. Rationale for each gate's specif
 - [ ] Data covers 2019-01-01 to present for all 4 ROIs
 - [ ] QA filter (`qa_value >= TROPOMI_OFFL_QA_THRESHOLD`, 0.75 — ADR-08) applied and pass rate logged per scene
 - [ ] No silent NaN rows — gaps flagged explicitly
-- [ ] Re-running notebook skips already-downloaded files
+- [ ] `data/processed/acquired_scenes.parquet` exists and records every acquired scene — resume keys on it, **not** on file presence, since processed scenes are deleted (ADR-36 amending ADR-15)
+- [ ] Batched partials collapse to the same table as an unbatched run, to within float64 rounding — asserted in `tests/test_raster.py`
+- [ ] Re-running notebook skips already-acquired scenes
 - [ ] Parquet write is atomic (ADR-11)
 - [ ] `01_data_acquisition.ipynb` runs top-to-bottom reproducibly
 

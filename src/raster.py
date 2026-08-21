@@ -50,6 +50,26 @@ _SCENE_DATE_ATTR = "scene_date"
 _COVERAGE_START_ATTR = "time_coverage_start"
 
 DEFAULT_NO2_DAILY_PATH = PROJECT_ROOT / "data" / "processed" / "no2_daily.parquet"
+DEFAULT_PARTIALS_PATH = PROJECT_ROOT / "data" / "processed" / "no2_partials.parquet"
+
+# The batch-level intermediate (ADR-36). EVERY column is additive, which is the
+# whole point: partials from different batches combine by summation, so a UTC
+# date whose scenes straddle a batch boundary still reconstructs exactly the
+# pixel-count-weighted mean that an unbatched run would produce.
+#
+# no2_pixel_count and qa_pass_count are currently the SAME quantity — pixels
+# surviving the QA mask serve as both the weight for the mean and the QA
+# numerator. They are kept as separate columns because they are separate
+# concepts, and a future change to either definition should not silently move
+# the other.
+PARTIALS_COLUMNS = (
+    "date",
+    "roi_id",
+    "no2_weighted_sum",
+    "no2_pixel_count",
+    "qa_pass_count",
+    "qa_total_count",
+)
 
 # The saved schema, in column order. roi_pixel_total is deliberately absent:
 # it is an intermediate needed only to combine same-day pass rates (ADR-18).
@@ -269,6 +289,218 @@ def flag_and_interpolate_gaps(
     return pd.concat(completed, ignore_index=True)
 
 
+def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
+    """Reduce a batch of scenes to additive per-(date, ROI) partials.
+
+    The batch half of ADR-36's split. Emits **sums, not means**, so a batch can
+    be processed and its ``.nc`` files deleted before the next batch arrives,
+    without losing the ability to combine a UTC date whose scenes straddle the
+    boundary. :func:`collapse_partials` reconstructs the documented
+    ``no2_mean`` and ``qa_pass_rate`` from these sums, algebraically exactly.
+
+    A file that cannot be read is logged and skipped, exactly as before: one
+    corrupt scene out of thousands must not end the run, and its absence
+    becomes a gap, which is already a represented state (ADR-19).
+
+    Args:
+        nc_paths: Downloaded scene paths for this batch.
+        rois: Mapping of ``roi_id`` to :class:`src.config.ROI`.
+
+    Returns:
+        One row per ``(date, roi_id)`` seen in this batch, with the columns in
+        :data:`PARTIALS_COLUMNS`.
+
+    Raises:
+        ValueError: If ``rois`` is empty.
+    """
+    if not rois:
+        raise ValueError("rois must not be empty")
+
+    rows: list[dict] = []
+    skipped = 0
+    for index, path in enumerate(nc_paths, start=1):
+        try:
+            rows.extend(_rows_for_scene(path, rois))
+        except RasterError as exc:
+            skipped += 1
+            LOGGER.error(
+                "[%d/%d] skipping %s: %s", index, len(nc_paths), path.name, exc
+            )
+
+    LOGGER.info(
+        "Read %d of %d scenes (%d skipped); %d ROI-observations extracted",
+        len(nc_paths) - skipped,
+        len(nc_paths),
+        skipped,
+        len(rows),
+    )
+
+    frame = pd.DataFrame(rows, columns=_OBSERVED_COLUMNS)
+    if frame.empty:
+        return pd.DataFrame(
+            {
+                name: pd.Series(dtype=_PARTIALS_DTYPES.get(name, "object"))
+                for name in PARTIALS_COLUMNS
+            }
+        )
+
+    frame["date"] = pd.to_datetime(frame["date"])
+    # no2_mean is NaN exactly when no2_pixel_count is 0, so filling with 0.0
+    # before multiplying contributes nothing rather than poisoning the sum.
+    frame["no2_weighted_sum"] = frame["no2_mean"].fillna(0.0) * frame["no2_pixel_count"]
+    frame["qa_pass_count"] = frame["no2_pixel_count"]
+    frame["qa_total_count"] = frame["roi_pixel_total"]
+
+    partials = (
+        frame.groupby(["date", "roi_id"], sort=True)[
+            ["no2_weighted_sum", "no2_pixel_count", "qa_pass_count", "qa_total_count"]
+        ]
+        .sum()
+        .reset_index()
+    )
+    return partials[list(PARTIALS_COLUMNS)].astype(_PARTIALS_DTYPES)
+
+
+def append_partials(partials_df: pd.DataFrame, path: Path | None = None) -> Path:
+    """Append a batch's partials to the running partials table, atomically.
+
+    Read-concat-rewrite rather than a true append: parquet has no append, and
+    the file stays small (one row per ROI-date, a few MB at full coverage)
+    while the raw scenes it summarises are ~2.5 TiB. Written through
+    ``io_utils.write_parquet_atomic`` so a crash mid-write cannot leave a
+    half-written table where the canonical one was (ADR-11).
+
+    This is step 4 of ADR-36's ordering, and it must complete **before** the
+    batch's ``.nc`` files are deleted. That ordering is the crash-safety
+    contract: a failure before it costs one batch of re-download, a failure
+    after it costs nothing.
+
+    Args:
+        partials_df: Output of :func:`build_scene_partials`.
+        path: Destination, defaulting to
+            ``data/processed/no2_partials.parquet``.
+
+    Returns:
+        The path written.
+
+    Raises:
+        ValueError: If ``partials_df`` does not carry the documented columns.
+    """
+    missing = [c for c in PARTIALS_COLUMNS if c not in partials_df.columns]
+    if missing:
+        raise ValueError(
+            f"append_partials: missing required column(s): {', '.join(missing)}"
+        )
+
+    resolved = DEFAULT_PARTIALS_PATH if path is None else path
+    incoming = partials_df[list(PARTIALS_COLUMNS)].astype(_PARTIALS_DTYPES)
+    if resolved.exists():
+        existing = pd.read_parquet(resolved)
+        combined = pd.concat([existing, incoming], ignore_index=True)
+    else:
+        combined = incoming
+    write_parquet_atomic(combined, resolved)
+    LOGGER.info(
+        "Appended %d partial rows; %s now holds %d",
+        len(incoming),
+        resolved.name,
+        len(combined),
+    )
+    return resolved
+
+
+def collapse_partials(
+    partials_df: pd.DataFrame,
+    *,
+    max_gap_interpolation_days: int,
+    dest: Path | None = None,
+) -> pd.DataFrame:
+    """Collapse accumulated partials into the documented daily NO2 table.
+
+    Sums every partial per ``(date, roi_id)`` — including rows contributed by
+    different batches — then reconstructs
+    ``no2_mean = no2_weighted_sum / no2_pixel_count`` and
+    ``qa_pass_rate = qa_pass_count / qa_total_count``. That is the *same*
+    pixel-count-weighted mean an unbatched run produces, differing only in
+    float64 summation order (ADR-36).
+
+    Gap flagging, short-gap interpolation, schema finalisation, the
+    ``(date, roi_id)`` uniqueness check and the atomic write are unchanged from
+    :func:`build_no2_daily`, which now delegates here.
+
+    Args:
+        partials_df: Accumulated partials, typically read from
+            ``data/processed/no2_partials.parquet``.
+        max_gap_interpolation_days: From ``config/model_params.yaml``. Required;
+            no default (ADR-14).
+        dest: Destination parquet path. Defaults to
+            ``data/processed/no2_daily.parquet``.
+
+    Returns:
+        The saved frame: ``date, roi_id, no2_mean, no2_pixel_count,
+        qa_pass_rate, gap`` with unique ``(date, roi_id)``.
+
+    Raises:
+        ValueError: If a required column is missing, if
+            ``max_gap_interpolation_days`` is invalid, or if ``(date, roi_id)``
+            uniqueness fails.
+    """
+    missing = [c for c in PARTIALS_COLUMNS if c not in partials_df.columns]
+    if missing:
+        raise ValueError(
+            f"collapse_partials: missing required column(s): {', '.join(missing)}"
+        )
+
+    if partials_df.empty:
+        observed = pd.DataFrame(columns=list(_MERGED_COLUMNS))
+    else:
+        frame = partials_df.copy()
+        frame["date"] = pd.to_datetime(frame["date"])
+        summed = (
+            frame.groupby(["date", "roi_id"], sort=True)[
+                [
+                    "no2_weighted_sum",
+                    "no2_pixel_count",
+                    "qa_pass_count",
+                    "qa_total_count",
+                ]
+            ]
+            .sum()
+            .reset_index()
+        )
+        pixels = summed["no2_pixel_count"]
+        totals = summed["qa_total_count"]
+        summed["no2_mean"] = np.where(
+            pixels > 0, summed["no2_weighted_sum"] / pixels.where(pixels > 0), np.nan
+        )
+        summed["qa_pass_rate"] = np.where(
+            totals > 0,
+            summed["qa_pass_count"] / totals.where(totals > 0),
+            np.nan,
+        )
+        observed = summed[list(_MERGED_COLUMNS)]
+
+    daily = flag_and_interpolate_gaps(observed, max_gap_interpolation_days)
+    daily = _finalise_schema(daily)
+
+    duplicated = daily.duplicated(subset=["date", "roi_id"]).sum()
+    if duplicated:
+        raise ValueError(
+            f"(date, roi_id) uniqueness violated on {duplicated} row(s) — refusing "
+            "to save a corrupt key."
+        )
+
+    resolved = DEFAULT_NO2_DAILY_PATH if dest is None else dest
+    write_parquet_atomic(daily, resolved)
+    LOGGER.info(
+        "Wrote %d rows to %s (%d flagged as gaps)",
+        len(daily),
+        resolved,
+        int(daily["gap"].sum()),
+    )
+    return daily
+
+
 def build_no2_daily(
     nc_paths: list[Path],
     rois: dict,
@@ -306,49 +538,28 @@ def build_no2_daily(
         ValueError: If ``rois`` is empty, if ``max_gap_interpolation_days`` is
             invalid, or if ``(date, roi_id)`` uniqueness fails after merging.
     """
-    if not rois:
-        raise ValueError("rois must not be empty")
-
-    rows: list[dict] = []
-    skipped = 0
-    for index, path in enumerate(nc_paths, start=1):
-        try:
-            rows.extend(_rows_for_scene(path, rois))
-        except RasterError as exc:
-            skipped += 1
-            LOGGER.error(
-                "[%d/%d] skipping %s: %s", index, len(nc_paths), path.name, exc
-            )
-
-    LOGGER.info(
-        "Read %d of %d scenes (%d skipped); %d ROI-observations extracted",
-        len(nc_paths) - skipped,
-        len(nc_paths),
-        skipped,
-        len(rows),
+    return collapse_partials(
+        build_scene_partials(nc_paths, rois),
+        max_gap_interpolation_days=max_gap_interpolation_days,
+        dest=dest,
     )
 
-    observed = _merge_same_day_scenes(pd.DataFrame(rows, columns=_OBSERVED_COLUMNS))
-    daily = flag_and_interpolate_gaps(observed, max_gap_interpolation_days)
-    daily = _finalise_schema(daily)
 
-    duplicated = daily.duplicated(subset=["date", "roi_id"]).sum()
-    if duplicated:
-        raise ValueError(
-            f"(date, roi_id) uniqueness violated on {duplicated} row(s) — refusing "
-            "to save a corrupt key."
-        )
+_MERGED_COLUMNS = (
+    "date",
+    "roi_id",
+    "no2_mean",
+    "no2_pixel_count",
+    "qa_pass_rate",
+)
 
-    resolved = DEFAULT_NO2_DAILY_PATH if dest is None else dest
-    write_parquet_atomic(daily, resolved)
-    LOGGER.info(
-        "Wrote %d rows to %s (%d flagged as gaps)",
-        len(daily),
-        resolved,
-        int(daily["gap"].sum()),
-    )
-    return daily
-
+_PARTIALS_DTYPES = {
+    "date": "datetime64[ns]",
+    "no2_weighted_sum": "float64",
+    "no2_pixel_count": "int64",
+    "qa_pass_count": "int64",
+    "qa_total_count": "int64",
+}
 
 _OBSERVED_COLUMNS = (
     "date",

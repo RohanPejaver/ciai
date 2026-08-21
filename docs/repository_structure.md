@@ -54,9 +54,12 @@ requirements.lock     ← Compiled from pyproject.toml by uv. Install from THIS,
                         from pyproject.toml directly (ADR-22)
 
 data/                 ← GITIGNORED. Never commit.
-  raw/                ← Downloaded .nc files (immutable after write)
+  raw/                ← Downloaded .nc files (immutable while present, and
+                        TRANSIENT — deleted per batch after reduction, ADR-36)
   processed/          ← .parquet outputs from each pipeline stage
-    no2_daily.parquet      ← Phase 1 output (per ROI-date)
+    no2_partials.parquet   ← Phase 1 batch intermediate, additive sums (ADR-36)
+    acquired_scenes.parquet ← Phase 1 manifest; owns resume/idempotency (ADR-36)
+    no2_daily.parquet      ← Phase 1 output (per ROI-date), collapsed from partials
     anomaly_daily.parquet  ← Phase 2 output, per-ROI
     ciai_daily.parquet     ← Phase 2 output, composite
   external/           ← PMI CSVs, holiday calendars
