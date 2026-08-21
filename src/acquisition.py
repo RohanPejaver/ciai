@@ -455,6 +455,32 @@ def scene_path(scene: dict, dest_dir: Path) -> Path:
     return dest_dir / (name if name.endswith(".nc") else f"{name}.nc")
 
 
+def _is_inside(target: Path, dest_dir: Path) -> bool:
+    """Report whether ``target`` resolves to a location strictly under ``dest_dir``.
+
+    :func:`scene_path` joins a caller-supplied ``name`` onto ``dest_dir``, and a
+    name of ``../victim.nc`` — or an absolute path — resolves outside it. The
+    deleters below run unattended for ~46 hours, so a malformed or hostile
+    manifest entry is the one input in this module that can reach files the
+    project never wrote. Containment is therefore checked where the ``unlink``
+    happens rather than trusted from the manifest.
+
+    Both sides are resolved, so a symlink planted inside ``dest_dir`` that
+    points outside it is refused too.
+
+    Returns:
+        ``True`` only if the resolved target lies strictly within the resolved
+        ``dest_dir``. Any resolution failure returns ``False``, which is the
+        fail-safe direction: every caller responds to ``False`` by keeping the
+        file.
+    """
+    try:
+        resolved, root = target.resolve(), dest_dir.resolve()
+    except OSError:
+        return False
+    return resolved != root and resolved.is_relative_to(root)
+
+
 class _RetryableDownloadError(RuntimeError):
     """A transient download failure worth another attempt.
 
@@ -593,6 +619,46 @@ def load_manifest(path: Path | None = None) -> pd.DataFrame:
             {name: pd.Series(dtype="object") for name in MANIFEST_COLUMNS}
         )
     return pd.read_parquet(resolved)
+
+
+def select_downloaded(
+    batch: list[dict], saved: list[Path], dest_dir: Path
+) -> list[dict]:
+    """Return the batch members whose file actually landed on disk.
+
+    Exists so that step 5 of ADR-36's ordering records what was *downloaded*
+    rather than what was *attempted*. :func:`bulk_download` survives per-scene
+    failures and returns only its successes, so a scene whose transfer failed
+    is absent from ``saved`` while still present in ``batch``. Handing the whole
+    batch to :func:`record_acquired` marks that scene acquired, and
+    :func:`unacquired` keys on the manifest and never on file presence — so no
+    later run would ever retry it. The scene becomes permanently invisible: an
+    observation lost, silently, with no file left behind to notice it by.
+
+    Passing only the successes costs at worst a redundant re-download of a few
+    minutes. That is the same asymmetry that puts ``append_partials`` before
+    ``record_acquired`` in ADR-36, and it resolves the same way — prefer
+    redundant work to lost data.
+
+    Matching goes through :func:`scene_path`, the helper the download itself
+    writes through, so a ``name`` carrying no ``.nc`` extension resolves to the
+    same file here as it did for the writer.
+
+    Args:
+        batch: The scenes handed to :func:`bulk_download`, in batch order.
+        saved: The paths :func:`bulk_download` returned.
+        dest_dir: The directory the scenes were downloaded into, normally
+            ``data/raw/``.
+
+    Returns:
+        The subset of ``batch`` present in ``saved``, in ``batch`` order.
+        Scenes left out stay unrecorded and so remain visible to
+        :func:`unacquired` for a later run to retry.
+    """
+    downloaded = {path.resolve() for path in saved}
+    return [
+        scene for scene in batch if scene_path(scene, dest_dir).resolve() in downloaded
+    ]
 
 
 def record_acquired(scenes: list[dict], path: Path | None = None) -> Path:
@@ -751,6 +817,10 @@ def sweep_orphaned_scenes(dest_dir: Path, manifest: pd.DataFrame) -> int:
     scenes downloaded but not yet reduced, converting a recoverable
     re-download into a silent lost observation (ADR-39).
 
+    A ``name`` that resolves outside ``dest_dir`` — ``../victim.nc``, or an
+    absolute path — is logged at WARNING and skipped. It is never deleted and
+    never raised: see :func:`_is_inside`.
+
     Args:
         dest_dir: The working directory holding downloaded scenes. An absent
             directory is a no-op — there is none before the first batch.
@@ -767,17 +837,32 @@ def sweep_orphaned_scenes(dest_dir: Path, manifest: pd.DataFrame) -> int:
     freed = 0
     removed: list[str] = []
     for name in manifest["name"].astype(str):
-        target = dest_dir / name
+        # Resolved through the writer's own helper: a deleter that builds the
+        # path differently would look in a place nothing was ever written.
+        target = scene_path({"name": name}, dest_dir)
+        if not _is_inside(target, dest_dir):
+            # A manifest name of ``../victim.nc`` or an absolute path escapes
+            # the working directory. Skipped rather than deleted, and skipped
+            # rather than raised: the sweep runs unattended, so refusing one
+            # entry costs a redundant file, while obeying it or aborting the
+            # run costs something nobody chose.
+            LOGGER.warning(
+                "Refusing to sweep %r: it resolves outside %s", name, dest_dir
+            )
+            continue
         if not target.exists():
             continue
         size = target.stat().st_size
         target.unlink()
         freed += size
-        removed.append(name)
+        removed.append(target.name)
         # Named individually and at INFO: over a 46-hour unattended run this
         # log is the only record that the sweep ran, and a sweep whose
         # deletions cannot be audited afterwards is one nobody should trust.
-        LOGGER.info("Swept orphaned scene %s (%.1f MB)", name, size / 1e6)
+        # It names ``target.name`` and not the manifest's ``name``: after the
+        # extension normalisation the two can differ, and an audit trail that
+        # names a file other than the one unlinked is worse than none.
+        LOGGER.info("Swept orphaned scene %s (%.1f MB)", target.name, size / 1e6)
 
     if removed:
         LOGGER.info(
@@ -804,11 +889,24 @@ def delete_batch_files(scenes: list[dict], dest_dir: Path) -> int:
 
     Returns:
         Bytes reclaimed. A scene whose file is already gone contributes zero
-        rather than raising: a resumed run may have deleted it already.
+        rather than raising: a resumed run may have deleted it already. A scene
+        whose name resolves outside ``dest_dir`` is refused exactly as in
+        :func:`sweep_orphaned_scenes` — logged at WARNING and skipped.
     """
     freed = 0
     for scene in scenes:
-        target = dest_dir / scene["name"]
+        # Same helper the download writes through, so writer and deleter agree
+        # about a scene's location by construction rather than by coincidence.
+        target = scene_path(scene, dest_dir)
+        if not _is_inside(target, dest_dir):
+            # As in the sweep: a name that escapes ``dest_dir`` is skipped and
+            # logged, never unlinked and never raised.
+            LOGGER.warning(
+                "Refusing to delete %r: it resolves outside %s",
+                scene.get("name"),
+                dest_dir,
+            )
+            continue
         if target.exists():
             freed += target.stat().st_size
             target.unlink()

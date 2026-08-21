@@ -10,6 +10,7 @@ re-checks that these stubs still describe reality.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -843,6 +844,52 @@ def test_the_manifest_accumulates_across_batches_without_duplicating(
     assert list(tmp_path.rglob("*.tmp")) == []
 
 
+# --- ADR-36 step 5: record only what actually downloaded ---------------------
+
+
+def test_only_the_scenes_that_downloaded_are_selected(tmp_path: Path) -> None:
+    """The line of the batch loop that decides whether an observation survives.
+
+    ``bulk_download`` survives per-scene failures and returns only successes.
+    Recording the whole batch would mark a failed scene acquired, and
+    ``unacquired`` keys on the manifest and never on file presence — so no
+    later run would ever retry it. That is a silent, permanent loss, against a
+    redundant re-download of minutes on the other side.
+    """
+    batch = [_batch_scene(i) for i in range(5)]
+    # Deliberately out of batch order: the result must follow ``batch``.
+    saved = [acquisition.scene_path(batch[i], tmp_path) for i in (3, 0)]
+
+    selected = acquisition.select_downloaded(batch, saved, tmp_path)
+
+    assert selected == [batch[0], batch[3]]
+
+
+def test_a_batch_that_downloaded_nothing_records_nothing(tmp_path: Path) -> None:
+    # Every scene stays unacquired, so the next run retries the whole batch.
+    batch = [_batch_scene(i) for i in range(3)]
+    assert acquisition.select_downloaded(batch, [], tmp_path) == []
+
+
+def test_a_fully_downloaded_batch_is_selected_whole(tmp_path: Path) -> None:
+    # The normal case must not deviate from the pre-ADR-36 behaviour.
+    batch = [_batch_scene(i) for i in range(4)]
+    saved = [acquisition.scene_path(scene, tmp_path) for scene in batch]
+    assert acquisition.select_downloaded(batch, saved, tmp_path) == batch
+
+
+def test_selection_matches_through_the_writers_extension_normalisation(
+    tmp_path: Path,
+) -> None:
+    # A name without .nc lands on disk as <name>.nc, so a matcher comparing raw
+    # names would drop a scene that in fact downloaded perfectly — and drop it
+    # into the "never recorded, endlessly re-downloaded" direction.
+    scene = {**_batch_scene(0), "name": "S5P_X"}
+    saved = [tmp_path / "S5P_X.nc"]
+
+    assert acquisition.select_downloaded([scene], saved, tmp_path) == [scene]
+
+
 def test_batches_preserve_order_and_the_last_may_be_short() -> None:
     scenes = [_batch_scene(i) for i in range(7)]
     batches = acquisition.plan_batches(scenes, 3)
@@ -904,6 +951,30 @@ def test_deleting_a_batch_reports_the_bytes_it_reclaimed(tmp_path: Path) -> None
 def test_deleting_an_already_absent_file_is_not_an_error(tmp_path: Path) -> None:
     # A resumed run may have deleted the batch already.
     assert acquisition.delete_batch_files([_batch_scene(0)], tmp_path) == 0
+
+
+def test_deletion_refuses_a_scene_name_that_escapes_the_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``..`` in a name must not reach outside ``dest_dir``.
+
+    ``scene_path`` joins the name onto ``dest_dir`` and does no containment
+    check, so ``../victim.nc`` resolves to a sibling of the working directory.
+    The deleters run unattended for ~46 hours; the file has to survive, and the
+    refusal has to be visible afterwards without aborting the run.
+    """
+    dest = tmp_path / "raw"
+    dest.mkdir(parents=True)
+    outside = tmp_path / "victim.nc"
+    outside.write_bytes(b"\0" * 64)
+    escaping = {**_batch_scene(0), "name": "../victim.nc"}
+
+    with caplog.at_level(logging.WARNING, logger="src.acquisition"):
+        freed = acquisition.delete_batch_files([escaping], dest)
+
+    assert outside.exists(), "a target outside dest_dir must never be deleted"
+    assert freed == 0
+    assert "Refusing to delete" in caplog.text
 
 
 # --- ADR-39: the orphan sweep ------------------------------------------------
@@ -1036,3 +1107,72 @@ def test_the_sweep_is_idempotent(tmp_path: Path) -> None:
 
     assert first == 2 * 2048
     assert second == 0
+
+
+def test_the_sweep_refuses_a_manifest_name_that_escapes_the_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The manifest is the sweep's only input, and it drives an ``unlink``.
+
+    ``scene_path`` does no containment check, so a ``name`` of ``../victim.nc``
+    resolves to a sibling of the working directory. The sweep must skip it and
+    say so: never delete, and never raise either — an unattended 46-hour run
+    should not be ended by one malformed row.
+    """
+    dest = tmp_path / "raw"
+    dest.mkdir(parents=True)
+    outside = tmp_path / "victim.nc"
+    outside.write_bytes(b"\0" * 64)
+    manifest_path = tmp_path / "manifest.parquet"
+    escaping = {**_batch_scene(0), "name": "../victim.nc"}
+    acquisition.record_acquired([escaping], manifest_path)
+
+    with caplog.at_level(logging.WARNING, logger="src.acquisition"):
+        freed = acquisition.sweep_orphaned_scenes(
+            dest, acquisition.load_manifest(manifest_path)
+        )
+
+    assert outside.exists(), "a target outside dest_dir must never be swept"
+    assert freed == 0
+    assert "Refusing to sweep" in caplog.text
+
+
+def test_a_manifest_name_without_the_extension_is_still_swept(
+    tmp_path: Path,
+) -> None:
+    # The sweep resolves through scene_path, so the defensive extension branch
+    # has to hold on the deleting side too: otherwise an orphan whose manifest
+    # name lacks .nc accumulates unnoticed across the whole run.
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    _write_nc(dest, {"name": "S5P_X.nc"}, size=4096)
+    acquisition.record_acquired([{**_batch_scene(0), "name": "S5P_X"}], manifest_path)
+
+    freed = acquisition.sweep_orphaned_scenes(
+        dest, acquisition.load_manifest(manifest_path)
+    )
+
+    assert freed == 4096
+    assert list(dest.glob("*.nc")) == []
+
+
+def test_the_sweep_log_names_the_file_it_actually_deleted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Over a 46-hour unattended run this log is the only deletion audit trail.
+
+    After the extension normalisation the manifest's ``name`` and the file on
+    disk can differ, and a record that names a file other than the one unlinked
+    is worse than no record at all.
+    """
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    _write_nc(dest, {"name": "S5P_X.nc"})
+    acquisition.record_acquired([{**_batch_scene(0), "name": "S5P_X"}], manifest_path)
+
+    with caplog.at_level(logging.INFO, logger="src.acquisition"):
+        acquisition.sweep_orphaned_scenes(
+            dest, acquisition.load_manifest(manifest_path)
+        )
+
+    swept = [m for m in caplog.messages if m.startswith("Swept orphaned scene")]
+    assert len(swept) == 1
+    assert "S5P_X.nc" in swept[0]

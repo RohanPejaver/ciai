@@ -37,6 +37,8 @@ actually require.
 
 from __future__ import annotations
 
+import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -60,6 +62,7 @@ from src.acquisition import (  # noqa: E402
     query_scenes,
     record_acquired,
     require_free_space,
+    sweep_orphaned_scenes,
     unacquired,
 )
 from src.auth import get_cdse_token, load_env  # noqa: E402
@@ -100,6 +103,8 @@ BYTE_TOLERANCE = 1024 * 1024
 # comfortably below one scene (~598 MB), so it would still catch a scene that
 # failed to delete, which is the failure this check exists to detect.
 VOLUME_TOLERANCE = 512 * 1024 * 1024
+
+LOGGER = logging.getLogger(__name__)
 
 _results: list[tuple[bool, str]] = []
 _findings: list[str] = []
@@ -333,6 +338,69 @@ def prove_partials_match(saved: list[Path], rois: dict, params: ModelParams) -> 
         _check(False, f"FRAMES DIVERGE — the design is wrong on real data: {exc}")
 
 
+def _private_scene_dir(saved: list[Path], dest: Path) -> dict[str, Path]:
+    """Give one run of the loop its own view of the downloaded scenes.
+
+    ``run_loop`` sweeps now, and a sweep deletes files. The clean run, the
+    crashed run, and the resume all replay the same five downloads, so each
+    needs a directory it may delete from without destroying the inputs of the
+    runs that follow it. Hard links cost no additional bytes and address the
+    same inode, so the reducer reads exactly what was downloaded; a filesystem
+    that refuses them falls back to a copy.
+
+    Args:
+        saved: The downloaded scene files in ``data/rehearsal/raw/``.
+        dest: The run's private directory, created if absent.
+
+    Returns:
+        Filename to path inside ``dest`` — the mapping ``run_loop`` resolves
+        scene names through.
+
+    Raises:
+        ValueError: If ``dest`` resolves to a directory the source scenes
+            already live in. The caller ``rmtree``s ``dest`` once the proof is
+            done, so that case would delete the downloads themselves — the
+            scenes every later proof still reads.
+    """
+    sources = {path.resolve().parent for path in saved}
+    if dest.resolve() in sources:
+        raise ValueError(
+            f"Refusing to build a private scene directory at {dest}: it is a "
+            "directory the source scenes already live in, and this directory "
+            "is deleted outright when the proof finishes, which would destroy "
+            "the downloads themselves."
+        )
+
+    dest.mkdir(parents=True, exist_ok=True)
+    linked: dict[str, Path] = {}
+    copied_bytes = 0
+    copies = 0
+    for path in saved:
+        target = dest / path.name
+        if not target.exists():
+            try:
+                os.link(path, target)
+            except OSError:
+                shutil.copy2(path, target)
+                copied_bytes += target.stat().st_size
+                copies += 1
+        linked[path.name] = target
+    if copies:
+        # The fallback is correct but not free, and free disk is this whole
+        # script's subject: spending several GB of it silently would corrupt
+        # the very measurements the rehearsal exists to produce.
+        LOGGER.warning(
+            "Hard links unavailable here: copied %d scene file(s) into %s, "
+            "duplicating %s bytes (%.2f GB) of disk that this rehearsal's own "
+            "free-space measurements now carry",
+            copies,
+            dest,
+            f"{copied_bytes:,}",
+            copied_bytes / 1e9,
+        )
+    return linked
+
+
 def prove_crash_resume(
     scenes: list[dict], saved: list[Path], rois: dict, params: ModelParams
 ) -> None:
@@ -345,24 +413,44 @@ def prove_crash_resume(
     _banner("PROOF 2 — the manifest survives a crash at the worst moment")
     work = REHEARSAL_DIR / "proof2"
     work.mkdir(parents=True, exist_ok=True)
-    by_name = {path.name: path for path in saved}
 
     def run_loop(
-        partials_path: Path, manifest_path: Path, *, crash_after_batch: int | None
+        partials_path: Path,
+        manifest_path: Path,
+        scene_dir: Path,
+        by_name: dict[str, Path],
+        *,
+        crash_after_batch: int | None,
     ) -> None:
         """The ADR-36 loop, optionally aborting inside the dangerous window."""
         pending = unacquired(scenes, load_manifest(manifest_path))
         for index, batch in enumerate(plan_batches(pending, REHEARSAL_BATCH_SCENES)):
-            paths = [by_name[s["name"]] for s in batch if s["name"] in by_name]
+            # 0. Reclaim what an earlier crash left behind (ADR-39), at the top
+            #    of every batch — where the production loop puts it.
+            sweep_orphaned_scenes(scene_dir, load_manifest(manifest_path))
+            processed = [s for s in batch if s["name"] in by_name]
+            paths = [by_name[s["name"]] for s in processed]
             append_partials(build_scene_partials(paths, rois), partials_path)
             if crash_after_batch is not None and index == crash_after_batch:
                 # Partials are on disk; the manifest has NOT recorded them.
                 raise RuntimeError("simulated crash")
-            record_acquired(batch, manifest_path)
+            # Only the scenes whose file was actually downloaded and handed to
+            # the reducer — the stand-in here for select_downloaded() in the
+            # production loop. Recording a scene that was never downloaded
+            # would hide it from unacquired() forever, turning a cheap
+            # re-download into a permanently missing observation.
+            record_acquired(processed, manifest_path)
 
     # --- the clean reference run ---
     clean_p, clean_m = work / "clean_partials.parquet", work / "clean_manifest.parquet"
-    run_loop(clean_p, clean_m, crash_after_batch=None)
+    clean_dir = work / "clean_scenes"
+    run_loop(
+        clean_p,
+        clean_m,
+        clean_dir,
+        _private_scene_dir(saved, clean_dir),
+        crash_after_batch=None,
+    )
     clean = collapse_partials(
         pd.read_parquet(clean_p),
         max_gap_interpolation_days=params.max_gap_interpolation_days,
@@ -372,8 +460,10 @@ def prove_crash_resume(
 
     # --- the crashed run, then resume ---
     crash_p, crash_m = work / "crash_partials.parquet", work / "crash_manifest.parquet"
+    crash_dir = work / "crash_scenes"
+    crash_names = _private_scene_dir(saved, crash_dir)
     try:
-        run_loop(crash_p, crash_m, crash_after_batch=0)
+        run_loop(crash_p, crash_m, crash_dir, crash_names, crash_after_batch=0)
     except RuntimeError:
         pass
     after_crash = load_manifest(crash_m)
@@ -387,7 +477,7 @@ def prove_crash_resume(
         "is the safe direction",
     )
 
-    run_loop(crash_p, crash_m, crash_after_batch=None)
+    run_loop(crash_p, crash_m, crash_dir, crash_names, crash_after_batch=None)
     resumed_manifest = load_manifest(crash_m)
     resumed = collapse_partials(
         pd.read_parquet(crash_p),
@@ -420,15 +510,24 @@ def prove_crash_resume(
                 same = clean[column].equals(resumed[column])
                 print(f"      {column}: {'identical' if same else 'DIFFERS'}")
 
-    # --- the orphan question: reported, not fixed ---
-    orphans = sorted(p.name for p in RAW_DIR.glob("*.nc"))
+    # --- the orphan question, closed by ADR-39 ---
+    remaining = sorted(p.name for p in crash_dir.glob("*.nc"))
     _skip(
-        f"after a crash and resume, {len(orphans)} .nc file(s) remain in the "
-        "batch directory. Nothing in the loop sweeps files orphaned by a crash: "
-        "deletion only ever covers the batch it just processed. Over ~23 batches "
-        "an accumulating orphan set would eat the headroom ADR-36 exists to "
-        "preserve. Decision for the user, not fixed here."
+        f"after the crash and resume, {len(remaining)} of {SCENE_COUNT} scene "
+        "file(s) remain in the run's directory. The orphan question this script "
+        "once left open is closed: sweep_orphaned_scenes runs at the start of "
+        "every batch and reclaims every file the manifest already records, so a "
+        "crash's orphans are freed by the next batch instead of accumulating "
+        "across the ~23-batch run (ADR-39). What is left is the final batch's "
+        "files, which no later batch follows; the production loop deletes those "
+        "at step 6, which this loop omits so the scenes stay readable to the "
+        "checks that run after it."
     )
+
+    # Hard links keep an inode alive, and PROOF 3b measures whole-volume free
+    # space across a deletion. Drop this proof's links before it does.
+    shutil.rmtree(clean_dir, ignore_errors=True)
+    shutil.rmtree(crash_dir, ignore_errors=True)
 
 
 def prove_deletion_returns_bytes(scenes: list[dict], params: ModelParams) -> None:
