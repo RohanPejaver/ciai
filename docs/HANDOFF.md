@@ -5,17 +5,32 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-20 (orphan-sweep and readiness-audit session;
-> supersedes the live-rehearsal checkpoint).
+> **Written:** 2026-08-20 (multi-agent audit session; supersedes the
+> orphan-sweep and readiness-audit checkpoint written earlier the same day).
 > **Branch:** `phase-3-5-implementation`, tracking
 > `origin/phase-3-5-implementation`. Branched from `phase-1-2-implementation`
 > @ `9cadfeb`. Not merged to `main`, not tagged — see § 6.
-> **Suite at write time:** 488 passed, Black clean, 0 real mypy errors.
+> **Suite at write time:** 496 passed, Black clean, 0 real mypy errors.
 
 ---
 
 ## 0. The one-paragraph version
 
+> ### ⛔ A multi-agent audit found a silent data-loss path. It is fixed.
+>
+> `record_acquired(batch)` recorded the **whole batch**, but `bulk_download`
+> returns only successes. A scene whose download failed was written to the
+> manifest, contributed no partials, and `unacquired()` never returned it
+> again — **a permanent hole in the series with no trace.** Over 4,513 scenes
+> and 23 batches this was not hypothetical. Fixed in `df57e1a` and pinned by
+> mutation-checked tests. **The previous checkpoint's claim that the loop
+> "cannot lose an observation" was false when written.**
+>
+> Two further defects from the same audit, also fixed: the deletion path had
+> no containment check (a manifest name of `../victim.nc` deleted outside the
+> working directory), and the sweep's audit log named the manifest spelling
+> rather than the file it actually unlinked.
+>
 > ### The code is ready. What remains is a decision.
 >
 > N10 is closed (ADR-39): **at the start of each batch, delete any `.nc` whose
@@ -232,7 +247,39 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ## 2. Session Changelog
 
-### Session 2026-08-20 (this checkpoint) — orphan sweep and readiness audit
+### Session 2026-08-20 (this checkpoint) — multi-agent audit
+
+No scenes downloaded. `data/raw/` byte-identical at 88 entries / 51,305,500 KB.
+`data/processed/` untouched. Notebooks unexecuted.
+
+Six agents: three independent investigators (repository / tests / architecture),
+one implementer, one adversarial verifier, one implementer for what the verifier
+found. The investigators were deliberately not shown each other's conclusions.
+
+| Commit | Contents |
+|---|---|
+| `df57e1a` | `fix(acquisition)` — data-loss path, path containment, audit log, stale rehearsal script, conftest guard; +8 tests. |
+| `ee3d792` | `docs` — four falsified claims corrected. |
+
+**What the audit caught that four prior single-agent sessions did not:**
+1. `record_acquired(batch)` losing failed downloads — the highest-severity
+   defect found in this project so far.
+2. The ADR-39 fix was **unpinned**: reverting it broke zero tests, because the
+   logic lived in a notebook and no test executes notebooks. The repair moved
+   it into `src/`.
+3. `scripts/rehearse_batch_loop.py` had gone stale and asserted the opposite of
+   shipped behaviour.
+4. Pre-existing path traversal in the deletion path.
+5. `data/raw/` is 87 S5P scenes plus an auth artifact, not 88 pilot scenes.
+
+**Convergent evidence:** the recon agent and the test agent independently found
+the sweep had no caller in `src/`, from different starting points. The
+architecture agent independently found the data-loss path. Where the recon
+agent and the architecture agent disagreed about whether the *sweep* endangers
+the pilot scenes, the architecture agent was right — the sweep's boundary is
+sound; `delete_batch_files` consumes them, correctly.
+
+### Session 2026-08-20 (earlier) — orphan sweep and readiness audit
 
 No scenes downloaded. `data/raw/` byte-identical at 88 entries / 51,305,500 KB
 (**87 S5P scenes plus `_cds_auth_check.nc`** — see the correction below);
@@ -1245,9 +1292,20 @@ B2 (token_provider):        VERIFIED by inspection — notebook 01 cell 10 passe
                             executed.
 Scene downloads this run:   VERIFIED ZERO — data/raw unchanged at 88 files /
                             51,305,500 KB.
-Unit tests:                 VERIFIED — 488 passed (pytest -q), Black clean.
+Unit tests:                 VERIFIED — 496 passed (pytest -q), Black clean.
+                            Up from 488: +8 test_acquisition for
+                            select_downloaded, path containment, and the
+                            corrected audit log.
                             Up from 480: +8 test_acquisition for the ADR-39
                             orphan sweep.
+Data-loss path:             FOUND AND FIXED (df57e1a), mutation-checked —
+                            reinstating record_acquired(batch) fails 2 tests.
+Path containment:           IMPLEMENTED AND UNIT-TESTED — deletions outside
+                            dest_dir are skipped and warned, never raised.
+Batch loop end-to-end:      STILL NOT EXERCISED. sweep_orphaned_scenes and
+                            select_downloaded have no caller in src/ outside
+                            the notebook, and no test executes a notebook. The
+                            functions are pinned; their ORCHESTRATION is not.
                             Up from 477: +3 test_raster for the ADR-36
                             double-count defect and the partials identity.
                             Earlier, up from 433: +9 test_raster (ADR-36),
