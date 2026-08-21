@@ -5,29 +5,34 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-19 (batched-acquisition session; supersedes the
-> pre-acquisition diagnostics checkpoint written earlier the same day).
+> **Written:** 2026-08-19 (live-rehearsal session; supersedes the
+> batched-acquisition checkpoint written earlier the same day).
 > **Branch:** `phase-3-5-implementation`, tracking
 > `origin/phase-3-5-implementation`. Branched from `phase-1-2-implementation`
 > @ `9cadfeb`. Not merged to `main`, not tagged — see § 6.
-> **Suite at write time:** 477 passed, Black clean, 0 real mypy errors.
+> **Suite at write time:** 480 passed, Black clean, 0 real mypy errors.
 
 ---
 
 ## 0. The one-paragraph version
 
-> ### The storage blocker is resolved in design — and unexercised in practice
+> ### B7: rehearsed against the live API — and it found a real defect
 >
-> **B7 no longer blocks B1.** The corpus is still 4,511 scenes / 2.45 TiB
-> against 791 GiB free (§ 4A), but acquisition now runs in **bounded batches**
-> that hold a working set of ~117 GiB and delete each batch's `.nc` files once
-> they have been reduced to additive partials (ADR-36). CDSE is the archive of
-> record; `data/raw/` is transient.
+> **Status: rehearsed, defect found, fixed, re-rehearsed clean. 21/21 checks
+> pass.** `scripts/rehearse_batch_loop.py` downloaded five real scenes into a
+> scratch directory and proved the three things fixtures cannot (§ 4F).
 >
-> **Say the caveat out loud: the batch loop has never run against the live
-> API.** Every part is unit-tested against stubs and `tmp_path`, and not one
-> scene has been downloaded or deleted. B7 is resolved *in design*, unproven
-> *in practice*. Details for operating it: § 4D.
+> **The defect was a silent data corruption.** A crash between the partial
+> write and the manifest write caused the resumed run to count that batch's
+> observations **twice** — doubling `no2_pixel_count` and skewing `qa_pass_rate`
+> and `no2_mean`. ADR-36 had claimed that window cost "nothing"; it was wrong,
+> and only real scenes exposed it. Fixed in `8bb4cf2`: partials carry
+> `scene_name` and appending de-duplicates on it. Reproduced at fixture level by
+> a regression test that fails against the pre-fix code.
+>
+> **One finding left open, deliberately:** files orphaned by a crash are never
+> swept (§ 4F). Over ~23 batches that would eat the headroom ADR-36 exists to
+> preserve. It is a decision for the user, not a fix to make inline.
 >
 > ### A defect that would have survived the acquisition is fixed
 >
@@ -208,7 +213,29 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ## 2. Session Changelog
 
-### Session 2026-08-19 (this checkpoint) — batching, feature fixes, coverage key
+### Session 2026-08-19 (this checkpoint) — live batch-loop rehearsal
+
+Five real scenes downloaded into `data/rehearsal/` under a narrow, explicit
+authorization, and deleted. **`data/raw/` byte-identical at 88 entries /
+51,305,500 KB; `data/processed/` never written to; free space back to baseline
+within host drift.** B1 was not exercised.
+
+| Commit | Contents |
+|---|---|
+| `8bb4cf2` | `fix(raster)` — the double-count defect the rehearsal exposed; partials gain `scene_name`, appending is idempotent; ADR-36's crash-cost table corrected. |
+| `a521ab8` | `test(acquisition)` — `scripts/rehearse_batch_loop.py`. |
+| *(this)* | `docs` — § 4F and the B7/N10 updates. |
+
+**Suite 477 → 480** (three fixture-level tests for the defect and the new
+partials identity). The rehearsal itself is not a pytest test and never runs in
+CI: it needs live credentials and 2.5 GB of transfer.
+
+**What the rehearsal changed about the ADRs.** ADR-36's crash-cost table said a
+failure between the partial write and the manifest write cost "nothing". It cost
+a silent double-count. The claim is corrected in place rather than left to be
+contradicted by the code.
+
+### Session 2026-08-19 (earlier) — batching, feature fixes, coverage key
 
 Three independent changes, three ADRs, three commits. **No scene was downloaded
 or deleted; `data/raw/` is byte-identical at 88 files / 51,305,500 KB, and free
@@ -356,12 +383,15 @@ model chain on synthetic data, built a real 4.9 MB dashboard, and measured
 ```text
 NEXT ACTION: a user decision. Nothing further can be built without one.
 
-  1. AUTHORIZE THE ACQUISITION (B1) — now the only blocker in front of
-     Phase 1. Storage is handled (B7 / ADR-36) and token expiry is handled
-     (B2 / ADR-27). ~23 batches, 45-63 h, resumable at batch granularity.
-     Before saying go, read § 4C: the acquisition is necessary but not
-     obviously sufficient for Phase 3, and § 4D's loop has never run
-     against the live API.
+  1. AUTHORIZE THE ACQUISITION (B1) — the only blocker in front of Phase 1.
+     Storage is handled (B7 / ADR-36), token expiry is handled (B2 /
+     ADR-27), and the loop is now rehearsed end to end on real scenes
+     (§ 4F). ~23 batches, 45-63 h, resumable at batch granularity.
+     Two things to weigh first: § 4C's read that the acquisition is
+     necessary but not obviously sufficient for Phase 3, and N10 — a
+     crashed batch leaves ~117 GiB of orphaned .nc files that nothing
+     sweeps. Decide the sweep rule before a long unattended run, not
+     during one.
 
   2. RATIFY OR REJECT ADR-35 (N8) — the Phase 3 stopping rule. Best
      settled BEFORE a number exists, which is the whole reason it was
@@ -711,6 +741,115 @@ accuracy and a sample size measured over different row sets.
 
 ---
 
+## 4F. FINDING — the live batch-loop rehearsal
+
+`scripts/rehearse_batch_loop.py`, run 2026-08-19. Five real scenes into
+`data/rehearsal/`, deleted at the end. `data/raw/` byte-identical throughout,
+`data/processed/` never written to. **21/21 checks pass** after one fix.
+
+### The five scenes — reuse these for any re-rehearsal
+
+Chosen to hit the hard cases rather than the easy ones. A future re-rehearsal
+should reuse them rather than re-deriving a set.
+
+```text
+#  date        mode   MB   name
+0  2019-03-01  RPRO  469   S5P_RPRO_L2__NO2____20190301T031704_20190301T045834_07147_03_020400_20221106T192449.nc
+1  2019-03-01  RPRO  469   S5P_RPRO_L2__NO2____20190301T045834_20190301T064005_07148_03_020400_20221106T192451.nc
+2  2019-03-02  RPRO  466   S5P_RPRO_L2__NO2____20190302T025809_20190302T043939_07161_03_020400_20221106T192819.nc
+3  2019-03-02  RPRO  470   S5P_RPRO_L2__NO2____20190302T043939_20190302T062109_07162_03_020400_20221106T193006.nc
+4  2024-06-04  OFFL  617   S5P_OFFL_L2__NO2____20240604T042842_20240604T061012_34416_03_020600_20240610T051016.nc
+
+batches of 3 and 2  ->  2019-03-01's pair merges inside batch 1
+                        2019-03-02's pair STRADDLES the boundary
+                        both ADR-16 processing modes present
+total 2,490,406,983 bytes (2.49 GB)
+```
+
+### THE DEFECT — a crash caused silent double-counting
+
+**This is why the rehearsal was worth running.** Fixtures had passed; real
+scenes did not.
+
+The loop appends partials (step 4), records the manifest (step 5), then deletes
+(step 6). A crash between 4 and 5 leaves the partials written and the batch
+unrecorded, so the resumed run re-processes exactly those scenes — and their
+contribution was **summed a second time**. The manifest's `drop_duplicates`
+protected the manifest, not the partials.
+
+```text
+resumed collapse vs clean collapse, BEFORE the fix:
+  no2_pixel_count   DIFFERS      <- doubled
+  qa_pass_rate      DIFFERS      <- skewed on straddling dates
+  no2_mean          identical    <- survived only by luck of the ratio
+at fixture level the same defect corrupts no2_mean on 33% of rows
+```
+
+ADR-36 had explicitly claimed that window cost "nothing". It was wrong, and the
+ADR is corrected in place.
+
+**The fix (`8bb4cf2`):** partials carry `scene_name`, and `append_partials`
+de-duplicates on `(scene_name, date, roi_id)`, so re-processing a batch
+overwrites its earlier contribution rather than adding to it.
+`build_scene_partials` no longer aggregates across scenes within a batch —
+that identity must survive to the append — and the sum is deferred to
+`collapse_partials`. Recording the manifest *first* was rejected: it converts a
+recoverable double-count into a silent lost observation.
+`test_reappending_a_batch_does_not_double_count_it` reproduces it against
+fixtures and fails on the pre-fix code.
+
+### The three proofs, after the fix
+
+```text
+PROOF 1 — partials match the unbatched path on real NetCDF
+  7,692 rows both ways; 5 (date, roi_id) keys received contributions from
+  more than one batch; assert_frame_equal(rtol=1e-12) passes.
+
+PROOF 2 — crash at the worst moment
+  crashed batch absent from manifest (retried, the safe direction);
+  resume recorded all 5 scenes (no under-skip);
+  manifest holds exactly the 5 ids (no over-skip);
+  resumed collapse == clean collapse (no double-count).
+
+PROOF 3 — free-space accounting
+  downloaded bytes == catalogue ContentLength sum, delta +0 (exact);
+  delete_batch_files reported exactly the bytes on disk (exact);
+  guard fired on an impossible requirement, with the shortfall named;
+  guard permitted a batch that fits.
+```
+
+**A bonus verification nobody planned:** scene 3 hit a live
+`BrokenPipeError` mid-download. The retry-with-backoff path recovered it
+automatically and the run completed with 5/5. That path had also never
+executed against the real service.
+
+### OPEN FINDING — orphaned files are never swept
+
+After a crash, the batch's `.nc` files remain. Nothing sweeps them:
+`delete_batch_files` only ever covers the batch it just processed, and a
+resumed run downloads into the same directory without clearing it. In the
+rehearsal, 5 files persisted through the crash.
+
+At full scale this matters. A crash rate of even one batch in five leaves
+~117 GiB of orphans behind every few batches, and the working-set ceiling
+ADR-36 exists to enforce assumes the directory is empty at the start of each
+cycle. **Reported, not fixed** — whether to sweep on resume, and on what rule
+(everything not in the current batch? everything older than N hours?), is a
+decision with consequences for a re-run's ability to reuse a partial download.
+
+### A note on what was NOT proven
+
+Free space at the whole-volume level is noisy: it drifts ~1.5 MB in 30 idle
+seconds and 14.3 MB between two readings minutes apart with nothing running.
+The first rehearsal used a 1 MB bound and "failed" on host background activity
+rather than on anything the rehearsal did. The deterministic claims — bytes
+written vs `ContentLength`, bytes deleted vs bytes on disk — are asserted
+**exactly** and both come out exact. The volume-level check is corroboration
+only, bounded at 512 MB, which is still below one scene (~598 MB) so it would
+still catch a scene left behind.
+
+---
+
 ## 4. Open Questions, Blockers, and Gates
 
 ### Blocking
@@ -726,19 +865,20 @@ executed against the live API (B7), and § 4C's read is that the acquisition is
 **necessary but not obviously sufficient** for Phase 3.
 Reference: ADR-27, ADR-36; § 4A; § 4C; § 4D.
 
-**~~B7 — The corpus is ~1,671 GiB larger than the free disk.~~ RESOLVED IN
-DESIGN, UNEXERCISED IN PRACTICE** — `1264366` (ADR-36).
+**~~B7 — The corpus is ~1,671 GiB larger than the free disk.~~ REHEARSED AND
+SOUND** — `1264366` (ADR-36), `8bb4cf2` (the defect it exposed).
 The corpus is unchanged at 2,512 GiB against 791 GiB free. What changed is that
 it no longer has to be held at once: scenes are processed 200 at a time
 (~117 GiB) and each batch's `.nc` files are deleted after reduction to additive
 partials, with CDSE as the archive of record. `require_free_space` refuses to
 start a batch that would not fit, sized from exact `ContentLength` values plus a
 100 GiB margin.
-**The caveat matters as much as the resolution: not one batch has ever run
-against the live API.** Every component is unit-tested against stubs and
-`tmp_path` fixtures; no scene was downloaded or deleted this session. Treat the
-first real batch as the actual verification.
-Reference: ADR-36; § 4D.
+**Now rehearsed against the live API** on five real scenes, with all three
+proofs passing (21/21 checks, § 4F). The rehearsal found and fixed a silent
+double-counting defect that fixtures had missed. What remains unexercised is
+*scale*: five scenes and two batches, not 4,511 and 23, so nothing here bounds
+cumulative behaviour — orphan accumulation (§ 4F) is the known instance of that.
+Reference: ADR-36; § 4D (operating it); § 4F (the rehearsal).
 
 **~~B2 — Notebook `01` calls `bulk_download` without a `token_provider`.~~
 RESOLVED** this session in `fbf0211`.
@@ -831,6 +971,15 @@ ADR-13 exists. It is marked `PROPOSED — awaiting user approval` and is **not i
 force**; do not cite or act on it until the user ratifies, amends, or rejects it.
 Reference: `docs/architecture_decisions.md` § ADR-35.
 
+**N10 — Files orphaned by a crashed batch are never swept.** *(new)*
+`delete_batch_files` only covers the batch it just processed, so a batch that
+crashes after downloading leaves its `.nc` files behind and a resumed run
+downloads into the same directory without clearing them. Demonstrated in the
+rehearsal (§ 4F). At ~117 GiB per batch this eats the headroom ADR-36 exists to
+enforce. **Deliberately not fixed**: the sweep rule is a real decision (sweeping
+everything not in the current batch would discard a partially-completed
+download that a re-run could otherwise reuse), and it is the user's.
+
 **N9 — `max_gap_interpolation_days` has never fired on real data.** *(new)*
 `max_gap_interpolation_days = 3` (ADR-08) interpolates runs of missing days no
 longer than three. On the pilot it executed **zero** times, because the gaps are
@@ -861,11 +1010,21 @@ carry `gap=True` and `qa_pass_rate=NaN`, so they must never enter the composite
 Entries are session 2026-08-19 (Phases 3–5) unless marked otherwise.
 
 ```text
-Batched acquisition:        DESIGNED, UNIT-TESTED, NEVER RUN. Partial/collapse
-                            equivalence proven on a straddling-date fixture
-                            (assert_frame_equal rtol=1e-12); all 67 pre-existing
-                            test_raster.py tests pass unedited. No batch has
-                            touched the live API. This is B7's real status.
+Batched acquisition:        REHEARSED AND SOUND (2026-08-19, 5 real scenes,
+                            21/21 checks). Partials match the unbatched path on
+                            real NetCDF at rtol=1e-12 with 5 multi-batch keys;
+                            crash-resume neither loses, over-skips, nor
+                            double-counts; byte accounting exact both ways; the
+                            free-space guard fires. Found and fixed a silent
+                            double-count fixtures had missed. UNEXERCISED AT
+                            SCALE: 5 scenes and 2 batches, not 4,511 and 23.
+Retry-with-backoff:         VERIFIED INCIDENTALLY — a live BrokenPipeError
+                            during the rehearsal was recovered automatically,
+                            5/5 scenes completed. That path had never run
+                            against the real service either.
+Orphan cleanup:             NOT IMPLEMENTED — files from a crashed batch are
+                            never swept (N10). Demonstrated, reported, not
+                            fixed.
 build_features defect:      VERIFIED FIXED — 0 rows -> 237 on a 1,200-day
                             synthetic series at 70% qualification. On the
                             pilot: 0 -> 2 rows, which is the expected result
@@ -899,8 +1058,10 @@ B2 (token_provider):        VERIFIED by inspection — notebook 01 cell 10 passe
                             executed.
 Scene downloads this run:   VERIFIED ZERO — data/raw unchanged at 88 files /
                             51,305,500 KB.
-Unit tests:                 VERIFIED — 477 passed (pytest -q), Black clean.
-                            Up from 433 this session: +9 test_raster (ADR-36),
+Unit tests:                 VERIFIED — 480 passed (pytest -q), Black clean.
+                            Up from 477: +3 test_raster for the ADR-36
+                            double-count defect and the partials identity.
+                            Earlier, up from 433: +9 test_raster (ADR-36),
                             +11 test_acquisition (ADR-36), +7 test_model
                             (ADR-38), +3 test_config, +14 parametrized cases.
                             Earlier, up from 315: +55 test_model,
@@ -1009,6 +1170,7 @@ Recorded so the next instance does not read these as mistakes.
 | What is the target variable? | `docs/machine_learning.md`; ADR-32 |
 | Which PMI series gates Phase 4? | `docs/validation.md`; ADR-33 |
 | What is the anomaly schema? | `docs/data_pipeline.md`; ADR-29 |
+| Has the batch loop actually run? | § 4F of this file; `scripts/rehearse_batch_loop.py` |
 | How does batched acquisition work? | `docs/architecture_decisions.md` § ADR-36; operating detail in § 4D of this file |
 | Why is `data/raw/` deleted as it goes? | ADR-36; `docs/engineering_principles.md` Data Principles |
 | Is there a Phase 3 stopping rule? | `docs/architecture_decisions.md` § ADR-35 — **PROPOSED, not in force** |
@@ -1021,9 +1183,10 @@ Recorded so the next instance does not read these as mistakes.
 
 ## 9. Instructions to the Next Claude Code Instance
 
-0. **The batch loop has never run against the live API (§ 4D, B7).** It is
-   unit-tested against stubs only. Do not describe it as proven, and do not
-   start it — that is B1 and it is the user's decision.
+0. **The batch loop is rehearsed on five scenes, not at scale (§ 4F).** It is
+   sound on real data; what is unproven is cumulative behaviour over 23
+   batches — N10 is the known instance. Do not start the full run; that is B1
+   and it is the user's decision.
 1. **Read `docs/CLAUDE.md` first, then `docs/workflow.md`.** They are the
    process, not background reading.
 2. **Do not treat any Phase 3/4/5 item as passing.** Every one is `BLOCKED` or
@@ -1059,6 +1222,10 @@ Recorded so the next instance does not read these as mistakes.
 13. **Do not "fix" the lag semantics** (§ 4E, ADR-38). A positional shift is a
    calendar shift here, deliberately. It is audited, explained, and now
    asserted.
-14. **Do not delete anything under `data/raw/` by hand.** The deletion path is
+14. **Re-run `scripts/rehearse_batch_loop.py` after any change to the batch
+   loop, partials, or manifest.** It is the only thing that exercises them
+   against real NetCDF, and it already caught one defect fixtures missed. It
+   downloads 2.5 GB and cleans up after itself.
+15. **Do not delete anything under `data/raw/` by hand.** The deletion path is
    `acquisition.delete_batch_files`, it runs only after partials and manifest
    are written, and the 88 pilot scenes are not part of any batch.
