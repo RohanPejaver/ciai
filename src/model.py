@@ -50,6 +50,29 @@ exemption in ``docs/coding_standards.md``.
 MONTHS_PER_YEAR = 12
 """Divisor for the cyclical month encoding — a property of the calendar."""
 
+_STABILITY_WINDOW_N = 500
+"""How many consecutive ``n`` must clear ``alpha`` before :func:`minimum_testable_n`
+believes the threshold.
+
+Not a project judgment call and not a config value: it is a search parameter
+sized against the arithmetic it is searching. The p-value's non-monotonicity in
+``n`` comes from rounding ``accuracy * n`` to whole successes, so the failures
+above a first hit arrive in a run whose gaps are bounded by that rounding
+period. Measured across accuracies 0.51–0.9 at alpha 0.05/0.01/0.001, the
+largest gap between consecutive failures after the first hit is 39 (at the
+worst case, accuracy 0.51). 500 is an order of magnitude of headroom over that.
+"""
+
+_MAX_TESTABLE_N = 100_000
+"""Upper bound on :func:`minimum_testable_n`'s scan, so a near-0.5 accuracy
+terminates instead of running away.
+
+Required n scales as roughly ``1 / (accuracy - 0.5) ** 2``: this cap covers
+accuracies down to about 0.505 at the strictest alpha the project uses, which
+is far below any bar ADR-12 would set. Above it the honest answer is "not
+testable", which the function raises rather than returns.
+"""
+
 _NON_FEATURE_COLUMNS = ("date", "ciai_score", "target")
 """Columns that ride along in the feature frame but are never model inputs.
 
@@ -528,6 +551,83 @@ def compute_binomial_significance(accuracy: float, n: int) -> float:
     successes = int(round(accuracy * n))
     return float(
         binomtest(successes, n, RANDOM_BASELINE_ACCURACY, alternative="greater").pvalue
+    )
+
+
+def minimum_testable_n(accuracy: float, alpha: float) -> int:
+    """Smallest ``n`` from which ``accuracy`` clears ``alpha`` and never stops.
+
+    Answers ADR-13's "insufficient power" question: below this many scored
+    rows, the ADR-12 significance gate could not have been cleared *at any
+    model quality*, so a failing p-value says nothing about the model. The
+    caller passes both figures explicitly from config (ADR-14) — this is a
+    derived quantity, not a stored one, so it has no config key of its own.
+
+    **The p-value is not monotonic in ``n``, and that is the whole point of
+    this function.** Successes are ``round(accuracy * n)``, so as ``n`` grows
+    the realized success rate sawtooths above and below ``accuracy`` and the
+    p-value jitters with it. A naive "return the first ``n`` where
+    ``p < alpha``" scan therefore returns a number that is not a threshold: for
+    ``(0.58, 0.01)`` the first hit is ``n = 213``, but the test *fails again*
+    at 11 of the 18 values between 213 and 231 (214–219, 221, 223, 225, 228,
+    230). 231 is the first ``n`` that clears and stays clear, and 231 is what
+    this returns. Do not "simplify" this back to the first hit.
+
+    Args:
+        accuracy: The directional accuracy the gate demands, strictly above
+            :data:`RANDOM_BASELINE_ACCURACY`.
+        alpha: The significance threshold, in ``(0, 1)`` exclusive.
+
+    Returns:
+        The smallest ``n`` such that :func:`compute_binomial_significance`
+        returns a p-value below ``alpha`` at that ``n`` and at every larger
+        ``n``, judged over a stability window (see ``_STABILITY_WINDOW_N``).
+
+    Raises:
+        ValueError: If ``accuracy`` is at or below the random baseline — no
+            ``n`` suffices, because a coin flip never beats a coin flip — or if
+            ``alpha`` is outside ``(0, 1)``, or if either is not a number.
+        ModelError: If no stable threshold appears below ``_MAX_TESTABLE_N``.
+            An accuracy that close to 0.5 needs more rows than any realistic
+            held-out set contains, and silently returning the cap would read as
+            an answer.
+    """
+    if not isinstance(accuracy, (int, float)) or isinstance(accuracy, bool):
+        raise ValueError(f"accuracy must be a number, got {accuracy!r}")
+    if not isinstance(alpha, (int, float)) or isinstance(alpha, bool):
+        raise ValueError(f"alpha must be a number, got {alpha!r}")
+    # NaN is a float, and every comparison against it is False, so it would
+    # otherwise slip past both range checks below and reach the search loop
+    # unrejected — caught only incidentally, several calls downstream.
+    if math.isnan(accuracy) or math.isnan(alpha):
+        raise ValueError(
+            f"accuracy and alpha must not be NaN, got {accuracy!r}, {alpha!r}"
+        )
+    if accuracy <= RANDOM_BASELINE_ACCURACY:
+        raise ValueError(
+            f"accuracy must exceed the random baseline "
+            f"({RANDOM_BASELINE_ACCURACY}) for any n to suffice, got {accuracy!r}"
+        )
+    if accuracy > 1.0:
+        raise ValueError(f"accuracy must be within (0.5, 1], got {accuracy!r}")
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f"alpha must be within (0, 1) exclusive, got {alpha!r}")
+
+    candidate: int | None = None
+    for n in range(1, _MAX_TESTABLE_N + 1):
+        if compute_binomial_significance(accuracy, n) < alpha:
+            if candidate is None:
+                candidate = n
+            if n - candidate + 1 >= _STABILITY_WINDOW_N:
+                return candidate
+        else:
+            candidate = None
+
+    raise ModelError(
+        f"minimum_testable_n: no sample size below {_MAX_TESTABLE_N} makes "
+        f"accuracy {accuracy} significant at alpha {alpha}. An accuracy this "
+        f"close to {RANDOM_BASELINE_ACCURACY} is not testable on any held-out "
+        f"set this project could produce."
     )
 
 

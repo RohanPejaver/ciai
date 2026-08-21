@@ -30,6 +30,7 @@ from src.model import (
     count_scored_rows,
     evaluate_directional_accuracy,
     load_model,
+    minimum_testable_n,
     save_model,
     train_test_split_temporal,
     train_xgboost,
@@ -474,6 +475,83 @@ def test_binomial_p_value_moves_when_n_moves_at_fixed_accuracy() -> None:
 def test_invalid_significance_arguments_raise(accuracy: float, n: object) -> None:
     with pytest.raises(ValueError):
         compute_binomial_significance(accuracy, n)  # type: ignore[arg-type]
+
+
+# --- minimum testable n ------------------------------------------------------
+
+# The shipped gate: min_directional_accuracy and binomial_significance_threshold
+# from config/model_params.yaml. Passed explicitly here exactly as the notebook
+# passes them (ADR-14) — the threshold is derived from these two, never stored.
+GATE_ACCURACY = 0.58
+GATE_ALPHA = 0.01
+GATE_MINIMUM_N = 231
+
+
+def test_minimum_testable_n_for_the_shipped_gate() -> None:
+    # ADR-13's outcome 3 turns on this number: below 231 scored rows the
+    # significance gate is unreachable at any model quality.
+    assert minimum_testable_n(GATE_ACCURACY, GATE_ALPHA) == GATE_MINIMUM_N
+
+
+def test_the_returned_n_is_a_real_boundary_not_an_arbitrary_hit() -> None:
+    # Clears at 231, fails at 230 — so it is the *first* n that works, not
+    # merely some n that happens to.
+    assert compute_binomial_significance(GATE_ACCURACY, GATE_MINIMUM_N) < GATE_ALPHA
+    assert (
+        compute_binomial_significance(GATE_ACCURACY, GATE_MINIMUM_N - 1) >= GATE_ALPHA
+    )
+
+
+def test_the_naive_first_hit_would_be_wrong_because_p_is_not_monotonic() -> None:
+    # successes = round(accuracy * n) makes the p-value sawtooth in n. The
+    # first n that clears alpha is 213, but the test fails again above it, so
+    # 213 is not a threshold and the function must not return it. This test
+    # exists to fail loudly if anyone "simplifies" the scan to first-hit.
+    naive_first_hit = 213
+    assert compute_binomial_significance(GATE_ACCURACY, naive_first_hit) < GATE_ALPHA
+    relapses = [
+        n
+        for n in range(naive_first_hit + 1, GATE_MINIMUM_N)
+        if compute_binomial_significance(GATE_ACCURACY, n) >= GATE_ALPHA
+    ]
+    assert relapses, "expected the test to fail again above the naive first hit"
+    assert minimum_testable_n(GATE_ACCURACY, GATE_ALPHA) > max(relapses)
+
+
+def test_a_tighter_alpha_never_needs_fewer_rows() -> None:
+    lenient = minimum_testable_n(GATE_ACCURACY, 0.05)
+    standard = minimum_testable_n(GATE_ACCURACY, 0.01)
+    strict = minimum_testable_n(GATE_ACCURACY, 0.001)
+    assert lenient <= standard <= strict
+
+
+def test_a_higher_accuracy_needs_fewer_rows() -> None:
+    assert minimum_testable_n(0.70, GATE_ALPHA) < minimum_testable_n(
+        GATE_ACCURACY, GATE_ALPHA
+    )
+
+
+@pytest.mark.parametrize("accuracy", [0.5, 0.4, 0.0, -0.1])
+def test_an_accuracy_at_or_below_chance_raises(accuracy: float) -> None:
+    # No n suffices: a coin flip never beats a coin flip.
+    with pytest.raises(ValueError):
+        minimum_testable_n(accuracy, GATE_ALPHA)
+
+
+@pytest.mark.parametrize("alpha", [0.0, 1.0, -0.01, 1.5, True])
+def test_an_alpha_outside_the_open_unit_interval_raises(alpha: object) -> None:
+    with pytest.raises(ValueError):
+        minimum_testable_n(GATE_ACCURACY, alpha)  # type: ignore[arg-type]
+
+
+def test_nan_is_rejected_rather_than_silently_reaching_the_search_loop() -> None:
+    # Every comparison against NaN is False, so it would otherwise slip past
+    # both range checks and be caught only incidentally, several calls deep
+    # into the search.
+    with pytest.raises(ValueError, match="NaN"):
+        minimum_testable_n(float("nan"), GATE_ALPHA)
+    with pytest.raises(ValueError, match="NaN"):
+        minimum_testable_n(GATE_ACCURACY, float("nan"))
 
 
 # --- SHAP and persistence to disk --------------------------------------------

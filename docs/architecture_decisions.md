@@ -1,6 +1,6 @@
 # Architecture Decisions
 
-> **Purpose:** Every settled design decision (ADR-01 through ADR-39, except ADR-35 which is **proposed and not yet ratified**), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
+> **Purpose:** Every settled design decision (ADR-01 through ADR-40; all ratified), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
 > **Audience:** Anyone questioning a design choice; AI agents needing rationale before proposing a change.
 > **Read when:** Before re-opening any design decision; whenever another document says "see ADR-N."
 > **Depends on:** [project_overview.md](project_overview.md)
@@ -41,11 +41,12 @@
 - [ADR-32: The target is the h-day-ahead *change* in CIAI, and the directional metric differences nothing](#adr-32-the-target-is-the-h-day-ahead-change-in-ciai-and-the-directional-metric-differences-nothing)
 - [ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check](#adr-33-nbs-is-the-pre-registered-pmi-series-caixin-is-a-robustness-check)
 - [ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against](#adr-34-viz-input-contracts-the-plotly-map-api-and-what-self-contained-is-asserted-against)
-- [ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result **(PROPOSED)**](#adr-35-a-phase-3-stopping-rule--one-re-check-pass-then-ship-the-honest-result-proposed)
+- [ADR-35: A Phase 3 stopping rule — three outcomes, decided before the number exists](#adr-35-a-phase-3-stopping-rule--three-outcomes-decided-before-the-number-exists)
 - [ADR-36: Acquisition runs in bounded batches; raw scenes are transient and the manifest owns idempotency](#adr-36-acquisition-runs-in-bounded-batches-raw-scenes-are-transient-and-the-manifest-owns-idempotency)
 - [ADR-37: The coverage attribution key is `low_coverage_dates_all_unobserved`, not `..._all_interpolated`](#adr-37-the-coverage-attribution-key-is-low_coverage_dates_all_unobserved-not-_all_interpolated)
 - [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
 - [ADR-39: Orphaned scenes are swept at batch start, on manifest membership alone](#adr-39-orphaned-scenes-are-swept-at-batch-start-on-manifest-membership-alone)
+- [ADR-40: The batch loop lives in `src/`, and its sequence is pinned by call-order tests](#adr-40-the-batch-loop-lives-in-src-and-its-sequence-is-pinned-by-call-order-tests)
 
 ---
 
@@ -413,13 +414,11 @@ What is asserted instead is that the document *references* nothing external for 
 
 One honest limitation, disclosed rather than hidden: the ROI map's **basemap tiles are fetched at view time**. That is inherent to every tile-based map and is not something inlining can fix; the *data* is embedded, the backdrop is not.
 
-**ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result (PROPOSED)**
+**ADR-35: A Phase 3 stopping rule — three outcomes, decided before the number exists**
 
-> **STATUS: PROPOSED — awaiting user approval. Not in force.** Unlike every
-> other ADR in this file, this one has not been ratified. It is a methodology
-> commitment about how a *failing* result will be handled, and it is the user's
-> to approve, amend, or reject. Do not cite it as settled, and do not act on it,
-> until that happens.
+> **STATUS: ACCEPTED 2026-08-21**, with the third outcome added at
+> ratification. It was PROPOSED across four sessions and is now settled. It is
+> in force: Phase 3 is judged by the three outcomes below and by nothing else.
 
 Phase 4 has a stopping rule and Phase 3 does not. ADR-13 says plainly: if the
 PMI correlation misses `p < 0.05` after one re-check pass of wind correction and
@@ -626,6 +625,75 @@ This changes `summarize_coverage`'s documented return contract, so
 `module_specifications.md`, `data_pipeline.md`, notebook `02` § 6, ADR-23's
 prose, and `tests/test_signal.py` all move with it.
 
+---
+
+**Amendment at ratification (2026-08-21): a third outcome, and the both-negative case.**
+
+The draft above handles two cases — the model clears the bar, or it is tested
+and fails. The project's own numbers imply a third, and leaving it unnamed is
+what makes it dangerous.
+
+**Why a third outcome exists.** Phase 3 requires `p < 0.01` at an accuracy of
+`0.58`. That is not only a quality bar, it is a **sample-size constraint**. A
+one-sided binomial test of 58% against a coin flip cannot reach `p < 0.01`
+until
+
+> **n = 231**
+
+scored rows — computed by `model.minimum_testable_n(0.58, 0.01)`, not asserted.
+Below that, the gate is unreachable *at any model quality*, including a perfect
+one. The figure is stated here so it is readable without running code, and
+computed there so it cannot drift from the config values it derives from.
+
+That number is not the naive one. Because successes are `round(accuracy * n)`,
+the p-value is **non-monotonic in n**: the first n where `p < 0.01` is 213, but
+there are eleven values between 213 and 231 where the test fails again. 231 is
+the smallest n from which the result holds for every larger n. A scan that stops
+at the first hit reports a threshold that is not one.
+
+The projected test set is ~313 rows — above 231, but not comfortably, and that
+projection rests on a ~70% date-qualification rate estimated from **winter-only
+pilot data** under an independence assumption that spatially correlated cloud
+cover violates (§ 4B of the handoff measured 50% clearing on observed ROI-days).
+If real qualification lands nearer 0.55–0.60, the test set falls to roughly
+85–150 rows and Phase 3 becomes untestable rather than failed.
+
+**The three outcomes.**
+
+1. **Passes.** MODEL_CARD reports the result against all three baselines
+   (ADR-12).
+
+2. **Tested and fails.** One re-check pass, limited to the feature set and
+   `xgboost_params`. The target definition (ADR-32), the split date, and the
+   0.58 bar are fixed and are **not** re-adjudicated in response to a result. If
+   it still fails, MODEL_CARD reports the failing numbers and the project ships
+   a documented negative Phase 3.
+
+3. **Insufficient power.** If the scored `n` falls below
+   `minimum_testable_n(min_directional_accuracy, binomial_significance_threshold)`,
+   report the achieved `n`, the coverage rate that produced it, and the power
+   limitation. **`test_start_date` is not moved. `roi_qa_pass_rate_threshold` is
+   not lowered. The lag set is not shortened to buy rows.** The finding is that
+   daily coverage at ADR-09's threshold does not support a t+7/t+14 directional
+   test — a real result about the data, not a failure to report.
+
+**Why outcome 3 had to be written down in advance.** Without it, the moment
+arrives as: the accuracy looks plausible, the p-value does not clear, and the
+obvious move is to pull `test_start_date` earlier to manufacture test rows. It
+would work. It would sound defensible. And it would be precisely the
+after-the-fact choice ADR-13 exists to forbid. Naming the outcome in advance
+converts that moment from a judgment made while staring at a disappointing
+number into a comparison the notebook already made — `03_ml_forecasting.ipynb`
+prints the achieved `n` against 231 and labels the row UNDERPOWERED itself.
+
+**If Phase 3 and Phase 4 both return negative.** The index and its coverage
+characterisation stand as the deliverable. MODEL_CARD reports both negatives
+without hedging, and `project_overview.md`'s framing section absorbs it — the
+documented honest null is already named there as part of the story. A signal
+that is informative about the present without being predictive of the near
+future is an ordinary finding, not an embarrassment; ADR-32 already records why
+persistence is a genuinely hard baseline at h=7 on daily data.
+
 **ADR-36: Acquisition runs in bounded batches; raw scenes are transient and the manifest owns idempotency**
 The full corpus is **4,511 scenes averaging 598 MB — 2,512 GiB, or 2.45 TiB** —
 measured from the live catalogue's own `ContentLength` values and cross-checked
@@ -823,3 +891,131 @@ nobody should trust with a filesystem.
 The behaviour that carries the risk — a file *not* in the manifest surviving —
 is pinned by `test_a_file_not_in_the_manifest_survives_the_sweep`, written
 before the implementation and deliberately kept first in its section.
+
+**ADR-40: The batch loop lives in `src/`, and its sequence is pinned by call-order tests**
+The acquisition's per-batch sequence — sweep, free-space check, download, select,
+reduce, record, delete — lived in a single notebook cell of **42 non-comment
+lines**. Two rules this repository already had said it should not:
+
+* `docs/repository_structure.md`: "Any notebook cell exceeding ~20 lines of
+  logic → move to `src/`, import it."
+* `docs/engineering_principles.md`: "Import from `src/` only — no business logic
+  in notebook cells."
+
+So this ADR is not a new principle. It records that the existing rules were
+being violated, and that the violation had a measurable cost.
+
+**The cost was not hypothetical.** Every crash-safety property this pipeline
+claims lives in that sequence rather than in any one function, and no test
+executed it. The consequences arrived twice:
+
+* Commit `8bb4cf2` fixed a **silent double-count** — a crash between the partial
+  write and the manifest write caused a resumed run to add a batch's
+  contribution twice. Found only by running the loop against real scenes.
+* Commit `df57e1a` fixed a **silent lost observation** — `record_acquired(batch)`
+  recorded scenes whose download had failed, so `unacquired()` never returned
+  them again. Found only by a multi-agent audit, and it had survived four
+  sessions of review.
+
+Both defects were in the *sequencing*, both were invisible to a suite that had
+unit-tested every function involved, and after the second fix the repository's
+own handoff recorded the residual risk in as many words: the functions are
+pinned, their sequencing is not.
+
+**The decision: the loop becomes `acquisition.run_batch_loop`, and the sequence
+is asserted by tests rather than guaranteed by convention.** Thresholds arrive
+explicitly from the caller (ADR-14); the notebook loads config, builds the
+`token_provider` closure, calls the function, and prints the returned summary.
+Progress logging moves inside, because over a 46-hour unattended run the log is
+the only observability there is, and a caller that has to assemble it can
+assemble it wrongly.
+
+**What "pinned" means concretely.** Recording stubs capture the order of
+operations and the tests assert on the sequence itself: deletion strictly after
+the manifest write, the manifest write strictly after the partials append, the
+sweep before the free-space check, and the whole sequence repeating across
+batches without interleaving. Separately, an injected exception is parametrised
+over each step and the resulting on-disk state is asserted — including the
+crash-between-partials-and-manifest case that `8bb4cf2` fixed, which now fails
+against the pre-fix behaviour rather than requiring a live rehearsal to expose.
+
+This is what "every public function has a unit test" does not buy you. A suite
+can cover every function completely and say nothing about the order they are
+called in; `docs/testing_strategy.md` now says so explicitly.
+
+**The extraction was behaviour-preserving by design.** No improvement was made
+while moving it. That constraint is the reason the move is trustworthy: had
+behaviour changed at the same time, a defect introduced by the extraction would
+be indistinguishable from an intentional change, and the pinning tests would be
+pinning the wrong thing. Any behaviour difference found during the move was to
+be reported rather than applied.
+
+Rejected alternative: **execute the notebook in CI** to cover the loop where it
+already lived. It needs live CDSE credentials, ~2.5 TiB of transfer, and 46
+hours. It is not a test; it is the job.
+
+Cross-references: ADR-36 defines the ordering and its crash-cost table, ADR-39
+adds the sweep as step 0, and ADR-27 supplies the `token_provider` the loop
+closes over. With this ADR the loop reads end to end from one place.
+
+> **Corrected after adversarial verification (2026-08-21).** The extraction was
+> reviewed by a Verification Agent whose brief was to falsify it, not confirm
+> it. Two findings changed the shipped behaviour; the rest are disclosed here
+> because they were found while checking whether "behaviour-preserving" was
+> actually true.
+>
+> **A gap the extraction inherited from ADR-39, exposed only once the whole
+> sequence could be tested as a unit.** `sweep_orphaned_scenes` ran at the top
+> of the per-batch loop only. A crash between the manifest write and the
+> deletion of the **final** batch leaves those scenes already recorded, so on
+> resume `unacquired()` returns nothing, no batch is planned, the loop body
+> never executes, and the sweep that lives inside it never runs. Those files —
+> up to one batch, ~117 GiB — were orphaned **permanently**, with no later run
+> ever reaching them. `run_batch_loop` now sweeps once, unconditionally, before
+> checking whether any batch is pending at all, in addition to the per-batch
+> sweep already inside the loop. Reproduced at fixture level by
+> `test_a_crash_after_the_FINAL_batchs_manifest_write_is_still_swept`, which
+> fails against the code without the pre-loop sweep.
+>
+> **Five behaviour differences from the original cell, not three as first
+> reported**, none of which needed reverting:
+>
+> 1. `print` → `LOGGER.info`, same information.
+> 2. `select_downloaded` moved to run immediately after `bulk_download` rather
+>    than between the partials append and the manifest write. Its position
+>    relative to step 5 is unobservable in this loop — nothing between the two
+>    call sites mutates `.nc` filesystem state — but it is not *pure*: it calls
+>    `Path.resolve()`, which follows symlinks. The in-code comment originally
+>    claimed purity; it now says "unobservable here," which is the claim that
+>    is actually true.
+> 3. **`token_provider()` is called once at the start of every run that has any
+>    pending work**, even a run that resumes with zero batches after the token
+>    is fetched — one extra live OAuth request per invocation beyond what the
+>    original cell made, and skipped entirely only when nothing is pending at
+>    all. This was disclosed by the extraction but not previously recorded
+>    here; it is a real, minor cost and not a defect.
+> 4. `load_manifest` / `append_partials` / `record_acquired` now take explicit
+>    paths where the cell relied on module defaults — identical only because
+>    the notebook happens to pass those same defaults.
+> 5. A leading blank line on the per-batch log header is gone.
+>
+> **Two contract gaps, both closed.** `run_batch_loop`'s docstring promised
+> `ValueError` for a negative `free_space_margin_gib` or a non-positive
+> `rate_limit_per_hour`, but both were validated only inside functions that run
+> *inside* the per-batch loop — so a fully-resumed or empty scene list skipped
+> validation entirely and returned a summary instead of raising. Both are now
+> validated eagerly, before the manifest is even read. Separately, `NaN` could
+> reach `model.minimum_testable_n`'s search loop unrejected — every comparison
+> against `NaN` is `False`, so it passed both range checks — and was caught
+> only incidentally several calls downstream; it is now rejected explicitly.
+>
+> **`scripts/rehearse_batch_loop.py` still hand-rolls its own copy of the loop**
+> rather than calling `run_batch_loop` directly, so it can diverge from the
+> shipped code the same way it did once before (ADR-39's fix). Its crash/resume
+> proof now calls the real `select_downloaded()` instead of a dict-membership
+> stand-in, closing the divergence that mattered most for what that proof
+> checks. It still does not exercise `require_free_space` or a real
+> `bulk_download` call through the shipped function — rewriting it to do so
+> needs mocking a live download inside `run_batch_loop` itself, which could not
+> be verified this session under the standing prohibition on downloading any
+> scene. Left as a known gap rather than shipped unverified; see the handoff.
