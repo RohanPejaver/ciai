@@ -663,6 +663,29 @@ what makes the run resumable across the 45–63 hours and multiple Colab session
 ADR-07 expects it to span. Deleting before recording would be the one ordering
 that can lose an observation permanently.
 
+> **Corrected by the live rehearsal.** This ADR originally claimed a crash
+> between steps 4 and 5 cost "nothing". That was **wrong**, and
+> `scripts/rehearse_batch_loop.py` proved it against real scenes. The partials
+> were written but the batch was not recorded, so the resumed run re-processed
+> exactly those scenes and **their contribution was summed a second time** —
+> doubling `no2_pixel_count` and skewing `qa_pass_rate` and `no2_mean` on any
+> date that also received a contribution from another batch. The manifest's
+> `drop_duplicates` protected the *manifest*, not the *partials*.
+>
+> **The fix: the partials carry `scene_name`, and `append_partials` de-duplicates
+> on `(scene_name, date, roi_id)`.** Re-processing a batch now overwrites its
+> earlier contribution instead of adding to it, so step 4 is idempotent and the
+> original claim becomes true. `build_scene_partials` therefore does *not*
+> aggregate across scenes within a batch — that identity has to survive to the
+> append; the sum is deferred to `collapse_partials`, which is where it always
+> belonged. Reproduced at fixture level by
+> `test_reappending_a_batch_does_not_double_count_it`, which fails against the
+> pre-fix code.
+>
+> The alternative — recording the manifest *before* appending the partials —
+> was rejected: it converts a recoverable double-count into a silent
+> **lost observation**, which is strictly worse.
+
 **Additive partials are the technical core.** `build_no2_daily` consumed every
 scene at once, which batching breaks: a single UTC date's scenes can straddle a
 boundary, and the pixel-count-weighted mean must still come out right. So
@@ -670,6 +693,7 @@ boundary, and the pixel-count-weighted mean must still come out right. So
 
 | Column | Meaning |
 |---|---|
+| `scene_name` | Which product contributed the row — the idempotency key |
 | `no2_weighted_sum` | Σ(scene ROI mean × scene ROI pixel count) |
 | `no2_pixel_count` | Σ pixels surviving QA |
 | `qa_pass_count` | Σ pixels passing QA |
@@ -723,7 +747,19 @@ memory without touching disk** — attractive, but `open_nc` is built on
 transport hiccup mid-parse would lose work that a file on disk survives.
 **Buying storage** — not available, which is the constraint that started this.
 
-**This design has never been exercised against the live API.** Every part of it
-is unit-tested against stubs and `tmp_path` fixtures, and not one scene has been
-downloaded or deleted. B7 is resolved *in design*; it is unproven *in practice*
-until the first real batch runs.
+**Rehearsed against the live API on five scenes.** `scripts/rehearse_batch_loop.py`
+downloads five real products into a scratch directory — chosen to include a
+same-date pair over one ROI, a date straddling the batch boundary, and both
+processing modes — and proves the three claims fixtures cannot: partials match
+the unbatched path on real NetCDF (`rtol=1e-12`), a crash in the dangerous
+window neither loses nor double-counts an observation, and the free-space
+accounting and guard behave as specified. **21/21 checks pass.** It found the
+double-count defect corrected above, which is exactly what it was for.
+
+One open finding, reported rather than fixed: **files orphaned by a crash are
+never swept.** `delete_batch_files` only ever covers the batch it just
+processed, so a batch that crashes after downloading leaves its `.nc` files
+behind, and a resumed run downloads into the same directory without clearing
+them. Over ~23 batches an accumulating orphan set would eat the headroom this
+ADR exists to preserve. Whether to sweep on resume, and on what rule, is the
+user's decision.

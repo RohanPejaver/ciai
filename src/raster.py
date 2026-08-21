@@ -62,7 +62,14 @@ DEFAULT_PARTIALS_PATH = PROJECT_ROOT / "data" / "processed" / "no2_partials.parq
 # numerator. They are kept as separate columns because they are separate
 # concepts, and a future change to either definition should not silently move
 # the other.
+#
+# scene_name carries which product contributed each row, and it is what makes
+# appending IDEMPOTENT. Without it a crash between the partial write and the
+# manifest write causes the batch to be re-processed on resume and its
+# contribution counted twice — found by scripts/rehearse_batch_loop.py against
+# real scenes, and fixed here (ADR-36).
 PARTIALS_COLUMNS = (
+    "scene_name",
     "date",
     "roi_id",
     "no2_weighted_sum",
@@ -307,8 +314,10 @@ def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
         rois: Mapping of ``roi_id`` to :class:`src.config.ROI`.
 
     Returns:
-        One row per ``(date, roi_id)`` seen in this batch, with the columns in
-        :data:`PARTIALS_COLUMNS`.
+        One row per ``(scene_name, date, roi_id)`` seen in this batch, with the
+        columns in :data:`PARTIALS_COLUMNS`. Rows are **not** aggregated across
+        scenes here: keeping the contributing product on each row is what lets
+        :func:`append_partials` recognise work it has already recorded.
 
     Raises:
         ValueError: If ``rois`` is empty.
@@ -320,7 +329,8 @@ def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
     skipped = 0
     for index, path in enumerate(nc_paths, start=1):
         try:
-            rows.extend(_rows_for_scene(path, rois))
+            for row in _rows_for_scene(path, rois):
+                rows.append({**row, "scene_name": path.name})
         except RasterError as exc:
             skipped += 1
             LOGGER.error(
@@ -335,7 +345,7 @@ def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
         len(rows),
     )
 
-    frame = pd.DataFrame(rows, columns=_OBSERVED_COLUMNS)
+    frame = pd.DataFrame(rows, columns=(*_OBSERVED_COLUMNS, "scene_name"))
     if frame.empty:
         return pd.DataFrame(
             {
@@ -351,8 +361,10 @@ def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
     frame["qa_pass_count"] = frame["no2_pixel_count"]
     frame["qa_total_count"] = frame["roi_pixel_total"]
 
+    # Grouped by scene as well as by (date, roi_id): a scene contributes one
+    # row per ROI it overlaps, and that identity must survive to the append.
     partials = (
-        frame.groupby(["date", "roi_id"], sort=True)[
+        frame.groupby(["scene_name", "date", "roi_id"], sort=True)[
             ["no2_weighted_sum", "no2_pixel_count", "qa_pass_count", "qa_total_count"]
         ]
         .sum()
@@ -374,6 +386,15 @@ def append_partials(partials_df: pd.DataFrame, path: Path | None = None) -> Path
     batch's ``.nc`` files are deleted. That ordering is the crash-safety
     contract: a failure before it costs one batch of re-download, a failure
     after it costs nothing.
+
+    **The append is idempotent**, keyed on ``(scene_name, date, roi_id)``. It
+    has to be: a crash between this call and ``record_acquired`` leaves the
+    partials written but the batch unrecorded, so the resumed run re-processes
+    exactly these scenes. Without the de-duplication their contribution would be
+    summed twice, silently doubling ``no2_pixel_count`` and skewing
+    ``qa_pass_rate`` on any date that also received a contribution from another
+    batch. That was not a hypothetical: it was reproduced against real scenes by
+    ``scripts/rehearse_batch_loop.py`` before being fixed.
 
     Args:
         partials_df: Output of :func:`build_scene_partials`.
@@ -399,6 +420,11 @@ def append_partials(partials_df: pd.DataFrame, path: Path | None = None) -> Path
         combined = pd.concat([existing, incoming], ignore_index=True)
     else:
         combined = incoming
+    # keep="last": a re-processed scene overwrites its earlier contribution
+    # rather than adding to it.
+    combined = combined.drop_duplicates(
+        subset=["scene_name", "date", "roi_id"], keep="last"
+    ).reset_index(drop=True)
     write_parquet_atomic(combined, resolved)
     LOGGER.info(
         "Appended %d partial rows; %s now holds %d",

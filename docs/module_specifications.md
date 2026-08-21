@@ -248,15 +248,24 @@ def build_scene_partials(nc_paths: list[Path], rois: dict) -> pd.DataFrame:
     deleted before the next arrives without losing the ability to combine a
     UTC date whose scenes straddle the boundary (ADR-36).
     Unreadable scenes are logged and skipped, as before.
-    Schema: date, roi_id, no2_weighted_sum (float64), no2_pixel_count
-    (int64), qa_pass_count (int64), qa_total_count (int64)."""
+    Rows are NOT aggregated across scenes here: scene_name must survive to
+    append_partials, which uses it as the idempotency key. The sum is
+    deferred to collapse_partials.
+    Schema: scene_name (str), date, roi_id, no2_weighted_sum (float64),
+    no2_pixel_count (int64), qa_pass_count (int64), qa_total_count
+    (int64)."""
 
 def append_partials(partials_df: pd.DataFrame, path: Path | None = None) -> Path:
     """Append a batch's partials to no2_partials.parquet, atomically
     (ADR-11). Read-concat-rewrite: parquet has no append, and the file is a
     few MB against the ~2.5 TiB of scenes it summarises.
     Must complete BEFORE the batch's .nc files are deleted — that ordering
-    is ADR-36's crash-safety contract."""
+    is ADR-36's crash-safety contract.
+    IDEMPOTENT, keyed on (scene_name, date, roi_id). A crash between this
+    call and record_acquired leaves the partials written but the batch
+    unrecorded, so the resumed run re-processes exactly these scenes;
+    without the de-duplication their contribution would be counted twice.
+    Found against real scenes by scripts/rehearse_batch_loop.py."""
 
 def collapse_partials(
     partials_df: pd.DataFrame,

@@ -848,11 +848,13 @@ def test_a_straddling_date_is_the_case_that_would_break_a_naive_split(
     straddle = pd.Timestamp("2019-01-03")
     assert straddle in set(first["date"])
     assert straddle in set(second["date"])
-    # And each half alone carries only part of the day's pixels.
+    # And each half alone carries only part of the day's pixels. Summed, not
+    # .iloc[0]: since ADR-36's idempotency fix a date carries one row per
+    # contributing scene, so the first row is only one scene's share.
     combined = build_scene_partials(scenes[2:4], ROIS)
     assert int(
-        combined.loc[combined["date"] == straddle, "no2_pixel_count"].iloc[0]
-    ) > int(first.loc[first["date"] == straddle, "no2_pixel_count"].iloc[0])
+        combined.loc[combined["date"] == straddle, "no2_pixel_count"].sum()
+    ) > int(first.loc[first["date"] == straddle, "no2_pixel_count"].sum())
 
 
 def test_partials_are_additive_across_batches(tmp_path: Path) -> None:
@@ -866,7 +868,7 @@ def test_partials_are_additive_across_batches(tmp_path: Path) -> None:
         ignore_index=True,
     )
     regrouped = (
-        halves.groupby(["date", "roi_id"], sort=True)[
+        halves.groupby(["scene_name", "date", "roi_id"], sort=True)[
             ["no2_weighted_sum", "no2_pixel_count", "qa_pass_count", "qa_total_count"]
         ]
         .sum()
@@ -936,3 +938,62 @@ def test_collapse_rejects_a_partials_frame_missing_a_column(
             max_gap_interpolation_days=3,
             dest=tmp_path / "x.parquet",
         )
+
+
+def test_reappending_a_batch_does_not_double_count_it(tmp_path: Path) -> None:
+    """The crash-resume defect, reproduced against fixtures.
+
+    ADR-36's loop appends partials, records the manifest, then deletes. A crash
+    between the first two leaves the partials written and the batch unrecorded,
+    so the resumed run re-processes exactly those scenes. Before the append was
+    made idempotent, their contribution was summed twice — doubling
+    ``no2_pixel_count`` and, on any date that also received a contribution from
+    another batch, skewing ``qa_pass_rate``.
+
+    Found by ``scripts/rehearse_batch_loop.py`` against real scenes. This is the
+    fixture-level reproduction; it fails against the pre-fix ``append_partials``.
+    """
+    scenes = _batch_fixture(tmp_path)
+    dest = tmp_path / "partials.parquet"
+
+    # The clean path: batch 0 once, batch 1 once.
+    append_partials(build_scene_partials(scenes[:3], ROIS), dest)
+    append_partials(build_scene_partials(scenes[3:], ROIS), dest)
+    clean = collapse_partials(
+        pd.read_parquet(dest),
+        max_gap_interpolation_days=3,
+        dest=tmp_path / "clean.parquet",
+    )
+
+    # The crashed path: batch 0 appended, crash before the manifest, resume
+    # re-processes batch 0 and then batch 1.
+    crashed = tmp_path / "crashed.parquet"
+    append_partials(build_scene_partials(scenes[:3], ROIS), crashed)
+    append_partials(build_scene_partials(scenes[:3], ROIS), crashed)  # the resume
+    append_partials(build_scene_partials(scenes[3:], ROIS), crashed)
+    resumed = collapse_partials(
+        pd.read_parquet(crashed),
+        max_gap_interpolation_days=3,
+        dest=tmp_path / "resumed.parquet",
+    )
+
+    pd.testing.assert_frame_equal(clean, resumed, rtol=1e-12)
+
+
+def test_partials_carry_the_contributing_scene_name(tmp_path: Path) -> None:
+    # The identity that makes the append idempotent.
+    scenes = _batch_fixture(tmp_path)
+    partials = build_scene_partials(scenes[:2], ROIS)
+    assert set(partials["scene_name"]) == {scenes[0].name, scenes[1].name}
+    assert not partials.duplicated(subset=["scene_name", "date", "roi_id"]).any()
+
+
+def test_two_scenes_on_one_date_stay_separate_rows_until_collapse(
+    tmp_path: Path,
+) -> None:
+    # Aggregating within the batch would destroy the identity the append needs,
+    # so the sum is deferred to collapse_partials.
+    scenes = _batch_fixture(tmp_path)
+    partials = build_scene_partials(scenes[:2], ROIS)  # both are 2019-01-02
+    same_day = partials.loc[partials["date"] == pd.Timestamp("2019-01-02")]
+    assert len(same_day) == 2
