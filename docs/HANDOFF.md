@@ -234,7 +234,8 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ### Session 2026-08-20 (this checkpoint) — orphan sweep and readiness audit
 
-No scenes downloaded. `data/raw/` byte-identical at 88 entries / 51,305,500 KB;
+No scenes downloaded. `data/raw/` byte-identical at 88 entries / 51,305,500 KB
+(**87 S5P scenes plus `_cds_auth_check.nc`** — see the correction below);
 `data/processed/` never written to. One catalogue enumeration (metadata only,
 ~4,600 records) to size the peak batch exactly, and one token check.
 
@@ -496,13 +497,13 @@ wall time
 
 disk
   free on the data volume            792 GiB
-  already present (88 pilot scenes)   49 GiB
+  already present (87 pilot scenes)   49 GiB
   additional bytes required       ~2,463 GiB
   SHORTFALL                       ~1,671 GiB      VERDICT: DOES NOT FIT
 ```
 
 **Cross-check.** The catalogue mean of **598 MB/scene** matches the **597
-MB/scene** actually on disk across the 88 pilot files to within 0.2%. The
+MB/scene** actually on disk across the 87 pilot scenes to within 0.2%. The
 estimate is not an extrapolation from a small sample; it is the sum of 4,511
 real `ContentLength` values, and it agrees with measured reality.
 
@@ -692,13 +693,21 @@ ENTRY POINT       notebooks/01_data_acquisition.ipynb, sections 4 and 5
 **Per-batch order — this is the crash-safety contract, not a style choice:**
 
 ```text
+0. sweep_orphaned_scenes(RAW_DIR, load_manifest())        reclaim crash orphans
 1. require_free_space(batch, RAW_DIR, margin_bytes=...)   refuse if it won't fit
 2. bulk_download(batch, ...)                              token_provider re-auths
 3. build_scene_partials(saved, rois)                      additive sums
 4. append_partials(partials)                              atomic
-5. record_acquired(batch)                                 atomic
+5. record_acquired(select_downloaded(batch, saved, ...))  atomic — ONLY what
+                                                          actually downloaded
 6. delete_batch_files(batch, RAW_DIR)                     only now
 ```
+
+Step 0 was added by ADR-39 and this block previously omitted it. Step 5 records
+**only the scenes whose download succeeded**: `bulk_download` returns successes
+only, so recording the whole batch made a failed download permanently invisible
+to `unacquired()` — a silent lost observation. Found by the multi-agent audit of
+2026-08-20.
 
 **Crash-recovery cost by where it stops:**
 
@@ -1296,7 +1305,7 @@ Statistical validation:     NOT VERIFIED — and now precisely quantified: 22 of
 - **Diff vs `9cadfeb`:** 26 files, +3,802 / −116.
 - **Nothing was committed that `.gitignore` excludes** — no `.env`, no `data/`,
   no `outputs/`, no `.nc`, no keys.
-- **Generated artifacts on disk, not in git:** `data/raw/*.nc` (88 pilot
+- **Generated artifacts on disk, not in git:** `data/raw/*.nc` (87 pilot
   scenes, 51,305,500 KB — **unchanged this session**),
   `data/processed/*.parquet`. `no2_partials.parquet` and
   `acquired_scenes.parquet` do **not** exist yet: they are created by the first
@@ -1412,4 +1421,10 @@ Recorded so the next instance does not read these as mistakes.
    exists is not a stopping rule.
 16. **Do not delete anything under `data/raw/` by hand.** The deletion path is
    `acquisition.delete_batch_files`, it runs only after partials and manifest
-   are written, and the 88 pilot scenes are not part of any batch.
+   are written. **Correction (2026-08-20): the 87 pilot scenes ARE part of the
+   corpus.** They are real 2019-2022 S5P products inside the plan window, so a
+   full run will find them already present, skip re-downloading them, reduce
+   them to partials, and then `delete_batch_files` will remove them — correctly,
+   because by then their bytes are redundant. The sweep is not the mechanism and
+   its boundary is sound; the operational fact is simply that `data/raw/` does
+   not survive a full acquisition intact. Do not plan around keeping it.

@@ -15,7 +15,7 @@
 
 ## Phase 1 — Data Acquisition
 
-`acquisition.py` queries CDSE for Sentinel-5P OFFL L2 NO2 scenes per ROI/date range, downloads them idempotently with exponential backoff, into `data/raw/` (immutable once written — see [coding_standards.md](coding_standards.md) Data rules). `raster.py` then opens each `.nc` file, applies the QA mask (`TROPOMI_OFFL_QA_THRESHOLD = 0.75` — [architecture_decisions.md](architecture_decisions.md) ADR-08), clips to each ROI's bounding box, and extracts a per-ROI-per-date mean.
+`acquisition.py` queries CDSE for Sentinel-5P L2 NO2 scenes per ROI/date range in **both accepted processing modes, OFFL and RPRO** (ADR-16 — RPRO is required for full 2019-to-present coverage), downloads them idempotently with exponential backoff, into `data/raw/`. Raw scenes are **immutable while present but transient**: ADR-36 deletes each batch once reduced, with CDSE as the archive of record. The blanket "immutable once written" rule in [coding_standards.md](coding_standards.md) predates ADR-36 and describes only the immutability half. `raster.py` then opens each `.nc` file, applies the QA mask (`TROPOMI_OFFL_QA_THRESHOLD = 0.75` — [architecture_decisions.md](architecture_decisions.md) ADR-08), clips to each ROI's bounding box, and extracts a per-ROI-per-date mean.
 
 Where multiple scenes intersect the same ROI on the same UTC day, they're combined by pixel-count-weighted mean, not overwrite or naive concatenation — see `collapse_partials` in [module_specifications.md](module_specifications.md).
 
