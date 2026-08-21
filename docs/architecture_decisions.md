@@ -42,6 +42,7 @@
 - [ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check](#adr-33-nbs-is-the-pre-registered-pmi-series-caixin-is-a-robustness-check)
 - [ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against](#adr-34-viz-input-contracts-the-plotly-map-api-and-what-self-contained-is-asserted-against)
 - [ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result **(PROPOSED)**](#adr-35-a-phase-3-stopping-rule--one-re-check-pass-then-ship-the-honest-result-proposed)
+- [ADR-37: The coverage attribution key is `low_coverage_dates_all_unobserved`, not `..._all_interpolated`](#adr-37-the-coverage-attribution-key-is-low_coverage_dates_all_unobserved-not-_all_interpolated)
 - [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
 
 ---
@@ -232,7 +233,7 @@ Implementing `signal.py` surfaced four questions the spec left open. Each change
 - **The trailing baseline window excludes the observation's own year.** ADR-10 says the baseline is "the median of `no2_mean` from the same ISO week number across the trailing `baseline_lookback_years` years", which does not say whether the current year counts. It must not. For a date in year *Y*, the window is *Y−1 … Y−lookback_years*. Including *Y* would put the observation being scored — or its same-week siblings — inside its own baseline, shrinking every anomaly toward zero and damping the COVID drop that Phase 2 exists to make visible. The effect is worst exactly where the signal is largest, because a large deviation would drag its own reference. This also keeps the baseline strictly historical, which is what makes CIAI usable as a nowcast rather than a hindsight statistic.
 - **`compute_anomaly` takes `lookback_years` explicitly.** The spec has it deriving `low_confidence_baseline = baseline_years_used < lookback_years` while its signature is `(no2_df, baseline_df)` — it was never given the value it needs to compare against. Resolved with a required keyword-only `lookback_years: int`, the same fix ADR-15 applied to `cdse_rate_limit_per_hour` and for the same ADR-14 reason: the alternative is an implicit `load_model_params()` call at the point of use, or smuggling the number through a redundant column. The documented positional signature is unchanged.
 - **A non-positive baseline yields `anomaly_score = NaN`, not an arithmetic artefact.** The anomaly is relative, `(observed − baseline) / baseline`, so a baseline of zero divides by zero and a *negative* baseline flips the sign of the result — a drop in activity would read as a rise. Negative values are not hypothetical here: TROPOMI tropospheric NO₂ retrievals legitimately go slightly negative over clean regions, because the retrieval is a difference of larger quantities with its own noise floor. Any `(date, roi_id)` whose baseline is `<= 0` or missing therefore gets `anomaly_score = NaN` rather than a number whose sign cannot be trusted. Clipping the baseline to a small positive floor was rejected: it manufactures enormous anomalies from near-zero denominators, which is a worse failure than an honest gap because it looks like signal.
-- **Coverage is reported as two separate fractions, by a function that owns the obligation.** ADR-20 requires Phase 2 to report the `gap=True` fraction alongside the `low_coverage=True` fraction, and to attribute low-coverage dates between "observed but below threshold" and "not observed at all" — otherwise an acquisition shortfall is misread as the `0.6` threshold being too strict. Nothing in the spec owned that reporting, which is how it would have quietly become a number someone eyeballed once in a notebook. `signal.summarize_coverage(anomaly_df, ciai_df) -> dict` returns `gap_fraction`, `low_coverage_fraction`, and the attribution split (`low_coverage_dates_all_interpolated` vs `low_coverage_dates_below_threshold`) as **distinct keys**. They are deliberately never combined into a single "coverage" number, because the two describe different failures with different remedies: one is fixed by downloading more scenes, the other by revisiting a threshold.
+- **Coverage is reported as two separate fractions, by a function that owns the obligation.** ADR-20 requires Phase 2 to report the `gap=True` fraction alongside the `low_coverage=True` fraction, and to attribute low-coverage dates between "observed but below threshold" and "not observed at all" — otherwise an acquisition shortfall is misread as the `0.6` threshold being too strict. Nothing in the spec owned that reporting, which is how it would have quietly become a number someone eyeballed once in a notebook. `signal.summarize_coverage(anomaly_df, ciai_df) -> dict` returns `gap_fraction`, `low_coverage_fraction`, and the attribution split (`low_coverage_dates_all_unobserved` — renamed from `..._all_interpolated` by ADR-37 — vs `low_coverage_dates_below_threshold`) as **distinct keys**. They are deliberately never combined into a single "coverage" number, because the two describe different failures with different remedies: one is fixed by downloading more scenes, the other by revisiting a threshold.
 
 Two consequences worth stating rather than leaving implicit. `build_ciai_score` requires a `wind_corrected_anomaly` column, which `correction.apply_wind_correction` produces — so the Phase 2 chain cannot run end to end until `correction.py` exists, and `build_ciai_score` raises a named error rather than silently falling back to the uncorrected `anomaly_score` (ADR-04 makes wind correction non-negotiable; a silent fallback would quietly ship the confounded index the ADR exists to prevent). Likewise `save_anomaly_daily` validates a `holiday_flag` column that `calendar_utils.get_holiday_mask` supplies, so it too gates on a module not yet written. Both are contract checks, not stubs.
 
@@ -582,3 +583,35 @@ construction rather than by accident. `compare_baselines` now returns
 than a convention a caller has to remember. This does not weaken ADR-12: it is
 what makes ADR-12's "N must be computed from the actual test-set row count"
 checkable at the call site.
+
+**ADR-37: The coverage attribution key is `low_coverage_dates_all_unobserved`, not `..._all_interpolated`**
+`signal.summarize_coverage` returned `low_coverage_dates_all_interpolated`,
+computed from `qa_pass_rate.isna()`. ADR-26 had already settled what a NaN pass
+rate means, and it is not "interpolated" — it is **unobserved**. ADR-26 exists
+precisely because `gap` conflated a fully-clouded ROI-day that *was* observed
+with one nothing ever looked at, and keying attribution on `qa_pass_rate` was
+the fix. The implementation followed ADR-26 correctly; only the key *name* kept
+the vocabulary ADR-26 had rejected.
+
+That is not a cosmetic mismatch. Measured on the pilot the key read **1,080**
+while the true interpolated count was **0** — `max_gap_interpolation_days = 3`
+never fired once, because the pilot's gaps are months long. The number was
+wrong, it was wrong by the entire magnitude of the series, and it was headed for
+MODEL_CARD.md under a name that made it read as "we reconstructed 1,080 dates"
+when the truth is "1,080 dates were never seen."
+
+**The decision: rename to `low_coverage_dates_all_unobserved`** and correct the
+docstring. The computation is unchanged and correct; only the label was lying.
+
+**A genuine interpolated-attribution count is deliberately not added.** It
+cannot be computed here. An interpolated row and a never-observed row both carry
+`qa_pass_rate = NaN`, and the columns that separate them — `gap`,
+`no2_pixel_count` — live in `no2_daily`, not in the `anomaly_daily` schema this
+function is handed. Deriving one from what *is* available would mean guessing,
+and a guessed attribution is how the ADR-26 conflation would come back under a
+new name. If that count is wanted later it needs a schema change, and it should
+arrive as its own key with its own ADR — never folded into this one.
+
+This changes `summarize_coverage`'s documented return contract, so
+`module_specifications.md`, `data_pipeline.md`, notebook `02` § 6, ADR-23's
+prose, and `tests/test_signal.py` all move with it.

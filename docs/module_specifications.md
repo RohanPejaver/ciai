@@ -414,8 +414,13 @@ def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
     "no usable measurement" and so includes fully-clouded ROI-days that WERE
     observed, which are a weather problem, not an acquisition shortfall.
     Returns {gap_fraction, low_coverage_fraction,
-    low_coverage_dates_all_interpolated, low_coverage_dates_below_threshold,
-    n_roi_days, n_dates}. Never combine these into one "coverage" figure: a
+    low_coverage_dates_all_unobserved, low_coverage_dates_below_threshold,
+    low_confidence_fraction, extreme_anomaly_count, n_roi_days, n_dates}.
+    The unobserved key was renamed from ..._all_interpolated, which named
+    the wrong thing — a NaN pass rate is UNOBSERVED, not interpolated
+    (ADR-26, ADR-37). A true interpolated count is not returned: the
+    columns that would distinguish the two live in no2_daily, not in the
+    anomaly_daily schema this function receives. Never combine these into one "coverage" figure: a
     gap is fixed by downloading more scenes, a below-threshold day by
     revisiting roi_qa_pass_rate_threshold (ADR-20, ADR-23)."""
 

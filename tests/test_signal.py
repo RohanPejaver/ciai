@@ -392,7 +392,7 @@ def test_coverage_attributes_low_coverage_dates_by_cause() -> None:
     ciai = build_ciai_score(anomaly, 0.6, 2)
     summary = summarize_coverage(anomaly, ciai)
 
-    assert summary["low_coverage_dates_all_interpolated"] == 1
+    assert summary["low_coverage_dates_all_unobserved"] == 1
     assert summary["low_coverage_dates_below_threshold"] == 1
 
 
@@ -529,7 +529,7 @@ def test_coverage_does_not_count_a_clouded_day_as_unobserved() -> None:
 
     # Both dates are low coverage, but for different reasons.
     assert summary["low_coverage_fraction"] == pytest.approx(1.0)
-    assert summary["low_coverage_dates_all_interpolated"] == 1
+    assert summary["low_coverage_dates_all_unobserved"] == 1
     assert summary["low_coverage_dates_below_threshold"] == 1
     # Only the genuinely unobserved rows count toward the gap fraction.
     assert summary["gap_fraction"] == pytest.approx(0.5)

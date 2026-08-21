@@ -307,9 +307,22 @@ def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
     (ADR-28). They are disclosed, not filtered — filtering would delete the
     COVID window, which ADR-10 records as having only one prior year.
 
+    ``low_coverage_dates_all_unobserved`` counts low-coverage dates where **no
+    ROI was observed at all** — every row that date has ``qa_pass_rate = NaN``,
+    which ADR-26 defines as *unobserved*. It was previously named
+    ``..._all_interpolated``, which named the wrong thing: on the pilot it read
+    1,080 while the true interpolated count was **0** (ADR-37).
+
+    A genuine interpolated-row count is deliberately **not** returned. It cannot
+    be derived here: an interpolated row and a never-observed row both carry
+    ``qa_pass_rate = NaN``, and the columns that distinguish them (``gap``,
+    ``no2_pixel_count``) live in ``no2_daily``, not in the ``anomaly_daily``
+    schema this function is given. Inventing the number from what is available
+    would rebuild exactly the conflation ADR-26 removed.
+
     Returns:
         ``{gap_fraction, low_coverage_fraction,
-        low_coverage_dates_all_interpolated, low_coverage_dates_below_threshold,
+        low_coverage_dates_all_unobserved, low_coverage_dates_below_threshold,
         low_confidence_fraction, extreme_anomaly_count, n_roi_days, n_dates}``.
 
     Raises:
@@ -334,10 +347,10 @@ def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
 
     # Split low-coverage dates by cause: nothing observed at all, versus
     # observed but not good enough. Different problems, different fixes.
-    all_interpolated = 0
+    all_unobserved = 0
     for date, group in frame.loc[frame["date"].isin(low_dates)].groupby("date"):
         if bool(unobserved.loc[group.index].all()):
-            all_interpolated += 1
+            all_unobserved += 1
 
     # Thin-baseline disclosure (ADR-28). Computed over scored rows only: an
     # unscored row has no anomaly to be over-confident about.
@@ -363,8 +376,8 @@ def summarize_coverage(anomaly_df: pd.DataFrame, ciai_df: pd.DataFrame) -> dict:
         "low_coverage_fraction": (
             float(ciai_df["low_coverage"].astype(bool).mean()) if len(ciai_df) else 0.0
         ),
-        "low_coverage_dates_all_interpolated": all_interpolated,
-        "low_coverage_dates_below_threshold": len(low_dates) - all_interpolated,
+        "low_coverage_dates_all_unobserved": all_unobserved,
+        "low_coverage_dates_below_threshold": len(low_dates) - all_unobserved,
         "low_confidence_fraction": low_confidence_fraction,
         "extreme_anomaly_count": extreme_anomaly_count,
         "n_roi_days": n_roi_days,
