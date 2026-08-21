@@ -1,6 +1,6 @@
 # Architecture Decisions
 
-> **Purpose:** Every settled design decision (ADR-01 through ADR-34, plus ADR-35 **proposed and not yet ratified**), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
+> **Purpose:** Every settled design decision (ADR-01 through ADR-38, except ADR-35 which is **proposed and not yet ratified**), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
 > **Audience:** Anyone questioning a design choice; AI agents needing rationale before proposing a change.
 > **Read when:** Before re-opening any design decision; whenever another document says "see ADR-N."
 > **Depends on:** [project_overview.md](project_overview.md)
@@ -42,6 +42,7 @@
 - [ADR-33: NBS is the pre-registered PMI series; Caixin is a robustness check](#adr-33-nbs-is-the-pre-registered-pmi-series-caixin-is-a-robustness-check)
 - [ADR-34: viz input contracts, the Plotly map API, and what "self-contained" is asserted against](#adr-34-viz-input-contracts-the-plotly-map-api-and-what-self-contained-is-asserted-against)
 - [ADR-35: A Phase 3 stopping rule — one re-check pass, then ship the honest result **(PROPOSED)**](#adr-35-a-phase-3-stopping-rule--one-re-check-pass-then-ship-the-honest-result-proposed)
+- [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
 
 ---
 
@@ -493,3 +494,91 @@ credible. A first Phase 3 run can fail for reasons that are plainly mechanical
 rather than substantive: a feature that is constant on real data, or
 hyperparameters tuned against nothing. One pass to address that is ordinary
 diligence. Two is where it stops being diligence.
+
+**ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted**
+An audit of `model.build_features` ahead of the acquisition found one thing
+right and three things wrong. The one that was right is recorded here at length,
+because it looks wrong at a glance and would otherwise be "fixed" by a future
+reader into something that actually is wrong.
+
+**The lag semantics are correct, and here is why.** Lags are computed with a
+*positional* `.shift(n)` on a date-sorted frame:
+
+```python
+frame[name] = frame["ciai_score"].shift(lag)
+```
+
+A positional shift is normally not a calendar shift, and the difference is
+exactly the kind of thing that silently corrupts a time-series model. It is a
+calendar shift **here** because `signal.build_ciai_score` reindexes over every
+date it saw and emits **exactly one row per date over a contiguous daily
+range** — including dates where nothing qualified, which carry
+`ciai_score = NaN` but still occupy a row. So row `i-7` *is* the calendar day
+seven days before row `i`, and `ciai_lag_7` genuinely means seven days ago.
+
+Two consequences follow, and both are deliberate. Features are computed
+**before** the `low_coverage` filter, so removing a low-coverage day cannot
+re-point its neighbours' lags at an earlier date. And a NaN score is skipped
+over *by value*, not *by position* — the lag reaches the right calendar day and
+finds it empty, which is the honest outcome. **Do not reindex, do not reorder,
+and do not rewrite lags to count only non-null rows.** A test now pins this by
+asserting a lag reaches past a NaN day by date.
+
+**But the invariant was assumed, not checked.** The whole argument above rests
+on one row per date with no holes. `build_features` rejected *duplicate* dates
+and never noticed a *missing* one. A partial write or a pre-filtered frame would
+have made every lag mean something different with no error raised — the worst
+failure shape available, since the model would train happily on mislabelled
+history. The contiguity is now asserted, and a gap raises `ModelError` naming
+the count and the first missing date.
+
+**The rolling means were broken, and the acquisition would not have fixed
+them.** The shipped call was:
+
+```python
+frame["ciai_score"].rolling(window).mean().shift(1)
+```
+
+`min_periods` defaults to the full window, and **pandas does not count a NaN as
+an observation**. Non-qualifying dates carry `ciai_score = NaN`, so
+`ciai_roll_28` demanded **28 consecutive qualifying days**. At the ~70%
+qualification rate the full acquisition is projected to produce, that is
+`0.7²⁸ ≈ 5e-5`. Measured on a 1,200-day synthetic series at that rate:
+`ciai_roll_28` was defined on **0.00%** of rows, `dropna` then removed
+everything, and `build_features` returned **0 rows**. More data does not help —
+the probability of a 28-day clean run does not improve with a longer series.
+
+**The decision: `min_periods = ceil(window * rolling_min_periods_fraction)`,
+with the fraction in config at 0.5.** A fraction rather than a fixed count,
+because the two shipped windows differ by 4× and a single count that is sensible
+for 28 days is either meaningless or impossible for 7. At 0.5 a 28-day window
+needs 14 observations against ~19.6 expected, and a 7-day window needs 4 against
+~4.9. The same synthetic series then yields **237 rows instead of 0**, with both
+rolling columns fully defined.
+
+Rejected alternative: **interpolating the composite** so the windows see a dense
+series. Rejected twice over. ADR-20 exists to keep observed and reconstructed
+values distinguishable, and this would blur exactly that line at the point where
+it matters most — and the composite is the series the *target* is built from
+(ADR-32), so imputing it would manufacture the signal the model is then credited
+with predicting. A thinner honest window beats a dense fabricated one.
+
+**`holiday_flag` coerced a failed lookup into a holiday.** `.map()` yields NaN
+for a date absent from `anomaly_df`, and `NaN.astype("bool")` is `True` in
+pandas. A missing holiday lookup therefore became a *holiday*, silently. The
+mapped value is now left nullable so the existing `dropna` removes the row —
+identical to how `wind_speed` already behaves. Deliberately **not**
+`fillna(False)`: an absent flag is a data problem, and defaulting it to "not a
+holiday" would hide the same failure in the other direction.
+
+**`n` no longer travels separately from the accuracy it describes.**
+`compare_baselines` aligns and drops all three series jointly, which loses the
+leading row the persistence baseline cannot reach; `count_scored_rows(y_true,
+y_pred_model)` keeps it. Feeding the former's `model_accuracy` and the latter's
+`n` into `compute_binomial_significance` tested an accuracy against a sample
+size measured over a different row set — off by one row here, but off by
+construction rather than by accident. `compare_baselines` now returns
+`n_scored` alongside the three accuracies, so the pairing is structural rather
+than a convention a caller has to remember. This does not weaken ADR-12: it is
+what makes ADR-12's "N must be computed from the actual test-set row count"
+checkable at the call site.

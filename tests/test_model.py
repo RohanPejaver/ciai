@@ -39,6 +39,10 @@ from src.model import (
 # fixture longer than any assertion could be read against.
 LAGS = (1, 2)
 ROLLS = (2,)
+# 1.0 keeps the small hand-computed fixtures below at pandas' old all-of-window
+# behaviour, so their expected values stay readable. The fraction's real effect
+# is exercised separately, further down.
+MIN_FRAC = 1.0
 
 XGB_PARAMS = {"n_estimators": 5, "max_depth": 2, "random_state": 42}
 
@@ -79,12 +83,15 @@ def _anomaly(
     )
 
 
-def _features(ciai: pd.DataFrame) -> pd.DataFrame:
+def _features(
+    ciai: pd.DataFrame, *, min_frac: float = MIN_FRAC, anomaly=None
+) -> pd.DataFrame:
     return build_features(
         ciai,
-        _anomaly(pd.DatetimeIndex(ciai["date"])),
+        _anomaly(pd.DatetimeIndex(ciai["date"])) if anomaly is None else anomaly,
         lag_days=LAGS,
         rolling_mean_days=ROLLS,
+        rolling_min_periods_fraction=min_frac,
     )
 
 
@@ -156,7 +163,13 @@ def test_wind_and_holiday_are_aggregated_from_the_per_roi_table() -> None:
     anomaly = _anomaly(pd.DatetimeIndex(ciai["date"]), wind=5.0, holiday=True)
     # One ROI missing its ERA5 value must not erase the other ROI's reading.
     anomaly.loc[0, "wind_speed_ms"] = np.nan
-    out = build_features(ciai, anomaly, lag_days=LAGS, rolling_mean_days=ROLLS)
+    out = build_features(
+        ciai,
+        anomaly,
+        lag_days=LAGS,
+        rolling_mean_days=ROLLS,
+        rolling_min_periods_fraction=MIN_FRAC,
+    )
     assert out["wind_speed"].tolist() == [5.0, 5.0]
     assert out["holiday_flag"].tolist() == [True, True]
 
@@ -186,7 +199,13 @@ def test_missing_input_column_raises_naming_it(
     else:
         anomaly = anomaly.drop(columns=[dropped])
     with pytest.raises(ModelError, match=expected):
-        build_features(ciai, anomaly, lag_days=LAGS, rolling_mean_days=ROLLS)
+        build_features(
+            ciai,
+            anomaly,
+            lag_days=LAGS,
+            rolling_mean_days=ROLLS,
+            rolling_min_periods_fraction=MIN_FRAC,
+        )
 
 
 def test_duplicate_dates_raise_rather_than_producing_meaningless_lags() -> None:
@@ -197,6 +216,7 @@ def test_duplicate_dates_raise_rather_than_producing_meaningless_lags() -> None:
             _anomaly(pd.DatetimeIndex(ciai["date"].unique())),
             lag_days=LAGS,
             rolling_mean_days=ROLLS,
+            rolling_min_periods_fraction=MIN_FRAC,
         )
 
 
@@ -209,6 +229,7 @@ def test_invalid_window_specification_raises(windows: object) -> None:
             _anomaly(pd.DatetimeIndex(ciai["date"])),
             lag_days=windows,  # type: ignore[arg-type]
             rolling_mean_days=ROLLS,
+            rolling_min_periods_fraction=MIN_FRAC,
         )
 
 
@@ -399,7 +420,7 @@ def test_all_three_baselines_are_scored_on_one_identical_row_set() -> None:
     assert result["random_baseline_accuracy"] == RANDOM_BASELINE_ACCURACY
 
 
-def test_compare_baselines_returns_the_three_adr_12_keys() -> None:
+def test_compare_baselines_returns_the_three_adr_12_keys_plus_its_own_n() -> None:
     y_true = pd.Series([0.5, -0.5, 0.5, -0.5])
     result = compare_baselines(
         y_true, pd.Series([1.0] * 4), compute_persistence_baseline(y_true)
@@ -408,7 +429,19 @@ def test_compare_baselines_returns_the_three_adr_12_keys() -> None:
         "model_accuracy",
         "random_baseline_accuracy",
         "persistence_accuracy",
+        "n_scored",
     }
+
+
+def test_the_returned_n_matches_the_rows_the_accuracies_were_scored_on() -> None:
+    # count_scored_rows(y_true, model) keeps the leading row that persistence
+    # cannot reach, so pairing it with model_accuracy would test an accuracy
+    # against a sample size that is not its own (ADR-38).
+    y_true = pd.Series([0.5, -0.5, 0.5, -0.5, 0.5])
+    model = pd.Series([1.0] * 5)
+    result = compare_baselines(y_true, model, compute_persistence_baseline(y_true))
+    assert result["n_scored"] == 4
+    assert count_scored_rows(y_true, model) == 5
 
 
 def test_compare_baselines_raises_when_nothing_is_jointly_scorable() -> None:
@@ -481,3 +514,121 @@ def test_loading_an_absent_model_points_at_the_notebook_that_makes_it(
 ) -> None:
     with pytest.raises(FileNotFoundError, match="03_ml_forecasting"):
         load_model(tmp_path / "absent.pkl")
+
+
+# --- ADR-38: the feature-engineering defects ---------------------------------
+
+
+def test_a_lag_reaches_back_by_calendar_day_not_by_non_null_position() -> None:
+    # An unqualified date carries ciai_score = NaN but still occupies a row, so
+    # a positional shift is a calendar shift. If lags ever counted only non-null
+    # rows, ciai_lag_2 here would reach 1.0 instead of the NaN day's neighbour.
+    ciai = _ciai([1.0, np.nan, 3.0, 4.0, 5.0, 6.0])
+    out = _features(ciai)
+    row = out.loc[out["date"] == pd.Timestamp("2020-01-05")].iloc[0]
+    assert row["ciai_lag_1"] == 4.0  # 2020-01-04
+    assert row["ciai_lag_2"] == 3.0  # 2020-01-03, not 1.0
+
+
+def test_a_rolling_window_needs_exactly_min_periods_observations() -> None:
+    # The ADR-38 defect in miniature: pandas does not count a NaN as an
+    # observation, so the default min_periods demanded a run of qualifying days.
+    # Jan-03 is unqualified. For Jan-05 the 2-day window covers Jan-03/Jan-04,
+    # i.e. exactly one observation — while its lag_1 (Jan-04) is defined, so the
+    # rolling window is the only thing that can drop the row.
+    ciai = _ciai([1.0, 2.0, np.nan, 4.0, 5.0, 6.0])
+    kwargs = dict(lag_days=(1,), rolling_mean_days=(2,))
+
+    lenient = build_features(
+        ciai,
+        _anomaly(pd.DatetimeIndex(ciai["date"])),
+        rolling_min_periods_fraction=0.5,  # ceil(2 * 0.5) = 1
+        **kwargs,
+    )
+    fifth = lenient.loc[lenient["date"] == pd.Timestamp("2020-01-05")].iloc[0]
+    assert fifth["ciai_roll_2"] == 4.0  # mean of [NaN, 4.0] over one observation
+
+    strict = build_features(
+        ciai,
+        _anomaly(pd.DatetimeIndex(ciai["date"])),
+        rolling_min_periods_fraction=1.0,  # both slots must be observed
+        **kwargs,
+    )
+    assert pd.Timestamp("2020-01-05") not in set(strict["date"])
+
+
+def test_realistic_qualification_yields_a_usable_feature_frame() -> None:
+    """The regression test for the whole ADR-38 defect.
+
+    At the ~70% date-qualification rate the acquisition is projected to
+    produce, the shipped 28-day window with pandas' default ``min_periods``
+    needs 28 *consecutive* qualifying days — probability 0.7**28 ~= 5e-5. Every
+    rolling column was NaN, ``dropna`` removed every row, and the function
+    returned nothing. This fails against the pre-ADR-38 code.
+    """
+    rng = np.random.default_rng(0)
+    n = 1200
+    qualifies = rng.random(n) < 0.70
+    scores = np.where(qualifies, np.cumsum(rng.normal(0, 0.05, n)), np.nan)
+    ciai = _ciai(list(scores), low_coverage=[not q for q in qualifies])
+
+    out = build_features(
+        ciai,
+        _anomaly(pd.DatetimeIndex(ciai["date"])),
+        lag_days=(7, 14, 28),
+        rolling_mean_days=(7, 28),
+        rolling_min_periods_fraction=0.5,
+    )
+    # 0.7 qualifying x 0.7**3 for the three lags ~= 24% of calendar dates.
+    assert len(out) > 200, f"expected a usable frame, got {len(out)} rows"
+    assert out["ciai_roll_28"].notna().all()
+    assert out["ciai_roll_7"].notna().all()
+
+
+def test_a_missing_date_row_raises_naming_the_gap() -> None:
+    # The contiguity invariant the lag semantics rest on, now asserted.
+    ciai = _ciai([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    holed = ciai.drop(index=3)  # removes 2020-01-04
+    with pytest.raises(ModelError, match="not a contiguous daily range"):
+        build_features(
+            holed,
+            _anomaly(pd.DatetimeIndex(ciai["date"])),
+            lag_days=LAGS,
+            rolling_mean_days=ROLLS,
+            rolling_min_periods_fraction=MIN_FRAC,
+        )
+    with pytest.raises(ModelError, match="2020-01-04"):
+        build_features(
+            holed,
+            _anomaly(pd.DatetimeIndex(ciai["date"])),
+            lag_days=LAGS,
+            rolling_mean_days=ROLLS,
+            rolling_min_periods_fraction=MIN_FRAC,
+        )
+
+
+def test_a_date_missing_from_anomaly_df_is_dropped_not_marked_a_holiday() -> None:
+    # NaN.astype("bool") is True, so the old coercion turned a failed lookup
+    # into a holiday. The row must be dropped instead, as wind_speed already is.
+    ciai = _ciai([1.0, 2.0, 3.0, 4.0, 5.0])
+    dates = pd.DatetimeIndex(ciai["date"])
+    partial = _anomaly(dates)
+    partial = partial.loc[partial["date"] != pd.Timestamp("2020-01-04")]
+
+    out = _features(ciai, anomaly=partial)
+    assert pd.Timestamp("2020-01-04") not in set(out["date"])
+    assert out["holiday_flag"].dtype == bool
+    assert not out["holiday_flag"].any()
+
+
+@pytest.mark.parametrize("fraction", [0.0, -0.1, 1.5, "0.5", True])
+def test_an_invalid_min_periods_fraction_raises(fraction: object) -> None:
+    ciai = _ciai([1.0, 2.0, 3.0, 4.0])
+    with pytest.raises(ValueError, match="rolling_min_periods_fraction"):
+        build_features(
+            ciai,
+            _anomaly(pd.DatetimeIndex(ciai["date"])),
+            lag_days=LAGS,
+            rolling_mean_days=ROLLS,
+            rolling_min_periods_fraction=fraction,  # type: ignore[arg-type]
+        )

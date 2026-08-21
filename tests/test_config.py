@@ -40,6 +40,7 @@ def test_shipped_model_params_match_documented_inventory() -> None:
         test_start_date="2023-01-01",
         lag_days=(7, 14, 28),
         rolling_mean_days=(7, 28),
+        rolling_min_periods_fraction=0.5,
         forecast_horizon_days=(7, 14),
         xgboost_params={
             "n_estimators": 300,
@@ -176,6 +177,9 @@ def test_malformed_yaml_raises_config_error(tmp_path: Path) -> None:
         ("lag_days", [7, 0]),
         ("lag_days", [7, -14]),
         ("lag_days", 7),  # scalar, not a list
+        ("rolling_min_periods_fraction", 0.0),  # 0 disables the guard entirely
+        ("rolling_min_periods_fraction", 1.5),
+        ("rolling_min_periods_fraction", "0.5"),
         ("forecast_horizon_days", []),
         ("forecast_horizon_days", [7, 0]),
         ("forecast_horizon_days", [7, -14]),

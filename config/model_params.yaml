@@ -29,6 +29,7 @@ min_wind_correction_observations: 30  # ADR-24 — min paired points before an R
 test_start_date: "2023-01-01"        # ADR-12 context
 lag_days: [7, 14, 28]                # model.py build_features
 rolling_mean_days: [7, 28]           # model.py build_features
+rolling_min_periods_fraction: 0.5    # ADR-38 — min observations per rolling window
 forecast_horizon_days: [7, 14]       # ADR-31 — the t+7 and t+14 models
 xgboost_params:                      # ADR-31 — passed verbatim to XGBRegressor
   n_estimators: 300

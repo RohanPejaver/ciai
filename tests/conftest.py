@@ -23,6 +23,7 @@ VALID_MODEL_PARAMS: dict[str, Any] = {
     "test_start_date": "2023-01-01",
     "lag_days": [7, 14, 28],
     "rolling_mean_days": [7, 28],
+    "rolling_min_periods_fraction": 0.5,
     "forecast_horizon_days": [7, 14],
     "xgboost_params": {
         "n_estimators": 300,

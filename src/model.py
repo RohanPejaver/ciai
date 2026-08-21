@@ -23,6 +23,7 @@ from the caller (ADR-14).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import pickle
 from collections.abc import Mapping
@@ -74,6 +75,7 @@ def build_features(
     *,
     lag_days: tuple[int, ...],
     rolling_mean_days: tuple[int, ...],
+    rolling_min_periods_fraction: float,
 ) -> pd.DataFrame:
     """Engineer the model's feature matrix from the two Phase 2 artifacts.
 
@@ -90,6 +92,12 @@ def build_features(
       window includes its own row's date. Including day *t* would not be
       leakage for a *t+h* target, but the distinction is subtle enough that
       pinning it explicitly is worth one line of code.
+      Each window requires ``ceil(n * rolling_min_periods_fraction)``
+      observations rather than pandas' default of all ``n``. Non-qualifying
+      dates carry ``ciai_score = NaN`` and pandas does not count a NaN as an
+      observation, so the default demanded ``n`` *consecutive* qualifying days
+      — which at a realistic qualification rate is never satisfied for a
+      28-day window, leaving the column NaN always (ADR-38).
     * ``wind_speed`` — the NaN-skipping mean of ``wind_speed_ms`` across ROIs
       on that date.
     * ``holiday_flag`` — True if any ROI row that date is flagged. The mask is
@@ -102,7 +110,10 @@ def build_features(
     *days* because ``signal.build_ciai_score`` emits exactly one row per date
     over a contiguous daily range. They are computed **before** low-coverage
     dates are removed, so removing a low-coverage day does not silently
-    redefine what "7 days ago" means for its neighbours.
+    redefine what "7 days ago" means for its neighbours. That contiguity is the
+    only thing making a positional shift a calendar shift, so it is **asserted**
+    here rather than assumed — a single missing date row would otherwise change
+    what every lag means with no error raised (ADR-38).
 
     Args:
         ciai_df: The ``ciai_daily`` table — ``date``, ``ciai_score``,
@@ -112,6 +123,10 @@ def build_features(
         lag_days: ``lag_days`` from config. Required and keyword-only, no
             default (ADR-14, ADR-30).
         rolling_mean_days: ``rolling_mean_days`` from config. Same contract.
+        rolling_min_periods_fraction: ``rolling_min_periods_fraction`` from
+            config — the share of each window that must hold an observation.
+            Same contract. Scales with the window, so one value governs both a
+            7-day and a 28-day mean (ADR-38).
 
     Returns:
         A frame indexed ``0..n-1`` carrying ``date``, ``ciai_score``, and one
@@ -121,10 +136,12 @@ def build_features(
         imputed lag is a fabricated observation of the past.
 
     Raises:
-        ModelError: If a required column is missing from either frame, or if
-            ``ciai_df`` holds a duplicate date.
+        ModelError: If a required column is missing from either frame, if
+            ``ciai_df`` holds a duplicate date, or if its dates are not a
+            contiguous daily range.
         ValueError: If either window tuple is empty or holds a non-positive
-            integer.
+            integer, or if ``rolling_min_periods_fraction`` is outside
+            ``(0, 1]``.
     """
     _require_columns(
         ciai_df, ("date", "ciai_score", "roi_count", "low_coverage"), "ciai_df"
@@ -134,6 +151,18 @@ def build_features(
     )
     _require_positive_int_sequence(lag_days, "lag_days")
     _require_positive_int_sequence(rolling_mean_days, "rolling_mean_days")
+    if isinstance(rolling_min_periods_fraction, bool) or not isinstance(
+        rolling_min_periods_fraction, (int, float)
+    ):
+        raise ValueError(
+            "rolling_min_periods_fraction must be a number, got "
+            f"{rolling_min_periods_fraction!r}"
+        )
+    if not 0.0 < rolling_min_periods_fraction <= 1.0:
+        raise ValueError(
+            "rolling_min_periods_fraction must be within (0, 1], got "
+            f"{rolling_min_periods_fraction!r}"
+        )
 
     frame = ciai_df.copy()
     frame["date"] = pd.to_datetime(frame["date"])
@@ -145,6 +174,7 @@ def build_features(
             "anything."
         )
     frame = frame.sort_values("date").reset_index(drop=True)
+    _require_contiguous_daily_dates(frame["date"])
 
     feature_names: list[str] = []
     for lag in lag_days:
@@ -153,13 +183,23 @@ def build_features(
         feature_names.append(name)
     for window in rolling_mean_days:
         name = f"ciai_roll_{window}"
+        # min_periods: pandas' default is the full window, and it does not
+        # count a NaN as an observation, so the default silently demands a run
+        # of consecutive qualifying days (ADR-38).
+        min_periods = math.ceil(window * rolling_min_periods_fraction)
         # shift(1): the window ends the day before the row it describes.
-        frame[name] = frame["ciai_score"].rolling(window).mean().shift(1)
+        frame[name] = (
+            frame["ciai_score"].rolling(window, min_periods=min_periods).mean().shift(1)
+        )
         feature_names.append(name)
 
     per_date = _aggregate_anomaly_per_date(anomaly_df)
     frame["wind_speed"] = frame["date"].map(per_date["wind_speed"])
-    frame["holiday_flag"] = frame["date"].map(per_date["holiday_flag"]).astype("bool")
+    # Left nullable on purpose. A date absent from anomaly_df maps to NaN, and
+    # NaN.astype("bool") is True — a failed lookup would become a holiday. The
+    # row is dropped below instead, exactly as a missing wind_speed already is.
+    # Not fillna(False): a silently absent flag is a data problem, not a False.
+    frame["holiday_flag"] = frame["date"].map(per_date["holiday_flag"])
     feature_names += ["wind_speed", "holiday_flag"]
 
     angle = 2.0 * np.pi * frame["date"].dt.month / MONTHS_PER_YEAR
@@ -174,7 +214,9 @@ def build_features(
         len(kept),
         len(frame),
     )
-    return kept[["date", "ciai_score", *feature_names]].reset_index(drop=True)
+    out = kept[["date", "ciai_score", *feature_names]].reset_index(drop=True)
+    # Safe only after the dropna above has removed every unmapped date.
+    return out.astype({"holiday_flag": "bool"})
 
 
 def build_target(features_df: pd.DataFrame, *, horizon_days: int) -> pd.Series:
@@ -417,7 +459,14 @@ def compare_baselines(
         y_pred_persistence: Output of :func:`compute_persistence_baseline`.
 
     Returns:
-        ``{"model_accuracy", "random_baseline_accuracy", "persistence_accuracy"}``.
+        ``{"model_accuracy", "random_baseline_accuracy", "persistence_accuracy",
+        "n_scored"}``. ``n_scored`` is the size of that shared row set, and is
+        returned rather than left to the caller because it is **not**
+        ``count_scored_rows(y_true, y_pred_model)`` — that figure keeps the
+        leading row persistence cannot reach. Pairing this function's
+        ``model_accuracy`` with that ``n`` would hand
+        :func:`compute_binomial_significance` an accuracy and a sample size
+        measured over different rows (ADR-38).
 
     Raises:
         ModelError: If no rows survive the joint alignment.
@@ -443,6 +492,7 @@ def compare_baselines(
         "persistence_accuracy": evaluate_directional_accuracy(
             joint["y_true"], joint["persistence"]
         ),
+        "n_scored": int(len(joint)),
     }
 
 
@@ -557,6 +607,32 @@ def load_model(path: Path) -> xgb.XGBRegressor:
     with path.open("rb") as handle:
         model: xgb.XGBRegressor = pickle.load(handle)
     return model
+
+
+def _require_contiguous_daily_dates(dates: pd.Series) -> None:
+    """Assert a sorted date column is a complete daily range with no holes.
+
+    This is what makes a positional ``.shift(n)`` a shift of ``n`` *calendar
+    days*. ``signal.build_ciai_score`` guarantees it by reindexing over every
+    date it saw, but a partially written or pre-filtered frame would not, and
+    the resulting lags would be wrong rather than absent (ADR-38).
+
+    Raises:
+        ModelError: Naming how many dates are missing and the first of them.
+    """
+    if dates.empty:
+        return
+    expected = pd.date_range(dates.iloc[0], dates.iloc[-1], freq="D")
+    if len(expected) == len(dates):
+        return
+    missing = expected.difference(pd.DatetimeIndex(dates))
+    raise ModelError(
+        f"build_features: ciai_df is not a contiguous daily range — "
+        f"{len(missing)} date(s) missing between "
+        f"{dates.iloc[0]:%Y-%m-%d} and {dates.iloc[-1]:%Y-%m-%d}, first is "
+        f"{missing[0]:%Y-%m-%d}. Lags are positional, so a hole would silently "
+        "change what every lag means."
+    )
 
 
 def _aggregate_anomaly_per_date(anomaly_df: pd.DataFrame) -> pd.DataFrame:

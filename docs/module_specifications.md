@@ -446,6 +446,7 @@ def build_features(
     *,
     lag_days: tuple[int, ...],
     rolling_mean_days: tuple[int, ...],
+    rolling_min_periods_fraction: float,
 ) -> pd.DataFrame:
     """Engineered features: ciai_lag_{n} for each lag_days entry,
     ciai_roll_{n} for each rolling_mean_days entry, plus wind_speed,
@@ -456,9 +457,18 @@ def build_features(
     neither holiday_flag nor wind_speed_ms, so both are aggregated per
     date from the per-ROI table (ADR-29, ADR-30).
     Rolling means are shifted one day so no window includes its own row's
-    date. Lags are computed BEFORE low_coverage dates are excluded, so
-    removing a low-coverage day does not redefine what "7 days ago" means
-    for its neighbours.
+    date, and require ceil(n * rolling_min_periods_fraction) observations
+    rather than pandas' default of all n — the default demands a run of
+    CONSECUTIVE qualifying days, which a 28-day window never gets (ADR-38).
+    Lags are computed BEFORE low_coverage dates are excluded, so removing a
+    low-coverage day does not redefine what "7 days ago" means for its
+    neighbours. Lag semantics were audited and are CORRECT: a positional
+    shift is a calendar shift because the composite is one contiguous row
+    per date. That contiguity is now asserted, not assumed — a missing date
+    row raises (ADR-38). Do not reindex or rewrite lags to skip NaN rows.
+    holiday_flag is left nullable so a date absent from anomaly_df is
+    dropped; NaN.astype("bool") is True, so coercing it would invent a
+    holiday (ADR-38).
     Excludes low_coverage=True dates. Rows with any NaN feature (the
     lag/rolling warm-up) are dropped, never imputed.
     Returns date, ciai_score, and one column per feature, indexed 0..n-1."""
@@ -525,9 +535,14 @@ def compare_baselines(
     y_true: pd.Series, y_pred_model: pd.Series, y_pred_persistence: pd.Series
 ) -> dict:
     """Returns {model_accuracy, random_baseline_accuracy
-    (= RANDOM_BASELINE_ACCURACY), persistence_accuracy}. Per ADR-12,
-    the model must strictly exceed both baselines, not just clear
-    min_directional_accuracy in isolation."""
+    (= RANDOM_BASELINE_ACCURACY), persistence_accuracy, n_scored}. Per
+    ADR-12, the model must strictly exceed both baselines, not just clear
+    min_directional_accuracy in isolation.
+    All three are scored on ONE jointly-aligned row set, and n_scored is
+    that set's size. Pass n_scored — not count_scored_rows(y_true,
+    y_pred_model) — to compute_binomial_significance: the latter keeps the
+    leading row persistence cannot reach, so pairing them would test an
+    accuracy against a sample size that is not its own (ADR-38)."""
 
 def compute_binomial_significance(accuracy: float, n: int) -> float:
     """One-sided binomial test of accuracy against H0=0.5 (scipy.stats.

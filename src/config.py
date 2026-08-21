@@ -126,6 +126,7 @@ class ModelParams:
     test_start_date: str
     lag_days: tuple[int, ...]
     rolling_mean_days: tuple[int, ...]
+    rolling_min_periods_fraction: float
     forecast_horizon_days: tuple[int, ...]
     xgboost_params: Mapping[str, Any]
     min_directional_accuracy: float
@@ -146,6 +147,7 @@ _FRACTION_KEYS = frozenset(
         "min_wind_correction_pass_fraction",
         "min_directional_accuracy",
         "binomial_significance_threshold",
+        "rolling_min_periods_fraction",
         "pmi_significance_threshold",
         "pmi_preferred_significance",
     }
