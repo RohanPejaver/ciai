@@ -5,32 +5,41 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-19 (pre-acquisition diagnostics session; supersedes the
-> Phase 3–5 checkpoint written earlier the same day).
-> **Branch:** `phase-3-5-implementation` — **now pushed** and tracking
+> **Written:** 2026-08-19 (batched-acquisition session; supersedes the
+> pre-acquisition diagnostics checkpoint written earlier the same day).
+> **Branch:** `phase-3-5-implementation`, tracking
 > `origin/phase-3-5-implementation`. Branched from `phase-1-2-implementation`
 > @ `9cadfeb`. Not merged to `main`, not tagged — see § 6.
-> **Suite at write time:** 433 passed, Black clean.
+> **Suite at write time:** 477 passed, Black clean, 0 real mypy errors.
 
 ---
 
 ## 0. The one-paragraph version
 
-> ### ⛔ STOP CONDITION HIT — the full acquisition does not fit on disk
+> ### The storage blocker is resolved in design — and unexercised in practice
 >
-> Measured against the live CDSE catalogue on 2026-08-19: the corpus is
-> **4,511 unique OFFL/RPRO scenes, 2,512 GiB (2.45 TiB)**. The data volume has
-> **792 GiB free**. That is a **shortfall of ~1,671 GiB**; free space covers
-> about **33%** of the corpus. The prior "200+ scenes" figure understated the
-> job by ~23×. Per the session instructions, no partitioning, streaming, or
-> cleanup scheme is proposed here — storage is **N6**, it is open, and it is
-> the user's to decide. **B1 must not be authorized until it is.**
-> Full numbers: § 4A.
+> **B7 no longer blocks B1.** The corpus is still 4,511 scenes / 2.45 TiB
+> against 791 GiB free (§ 4A), but acquisition now runs in **bounded batches**
+> that hold a working set of ~117 GiB and delete each batch's `.nc` files once
+> they have been reduced to additive partials (ADR-36). CDSE is the archive of
+> record; `data/raw/` is transient.
 >
-> Separately, and independently: of the ROI-days that *were* observed in the
-> pilot, only **50% cleared `roi_qa_pass_rate_threshold = 0.6`**, and a third
-> of those that did had no defined baseline. See § 4B and the hedged read in
-> § 4C — the acquisition is necessary but may not be sufficient.
+> **Say the caveat out loud: the batch loop has never run against the live
+> API.** Every part is unit-tested against stubs and `tmp_path`, and not one
+> scene has been downloaded or deleted. B7 is resolved *in design*, unproven
+> *in practice*. Details for operating it: § 4D.
+>
+> ### A defect that would have survived the acquisition is fixed
+>
+> `build_features` returned **0 rows** at the projected ~70% qualification rate
+> — not because of thin data, but because `.rolling(28)` defaults to requiring
+> 28 *consecutive* non-NaN scores. More data would not have fixed it. Now
+> **237 rows** on the same synthetic series, and ~630 projected over the full
+> window (§ 4E). Two smaller latent bugs went with it.
+>
+> The § 4B coverage findings stand unchanged: only **50% of observed ROI-days
+> clear `roi_qa_pass_rate_threshold = 0.6`**, and the acquisition remains
+> necessary but not obviously sufficient (§ 4C).
 
 Every `src/` module the project calls for now exists and is unit-tested:
 `model.py`, `validation.py`, and `viz.py` landed this session, along with six
@@ -40,8 +49,9 @@ could be**, because the gates are *measurements* and the only data on disk is
 staged pilot data. Concretely: `build_features` returns **0 rows** on the
 current `ciai_daily.parquet`, so Phase 3 cannot be scored at all. That is the
 correct behaviour, not a defect. The machinery is built; the measurement is
-blocked on the acquisition, which remains the user's decision (§ 4 B1) — and
-which is now itself blocked on storage (§ 4A, B7).
+blocked on the acquisition, which remains the user's decision (§ 4 B1). The
+storage obstacle that previously sat in front of B1 is now resolved in design
+(§ 4D).
 
 ---
 
@@ -198,7 +208,36 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ## 2. Session Changelog
 
-### Session 2026-08-19 (this checkpoint) — pre-acquisition diagnostics
+### Session 2026-08-19 (this checkpoint) — batching, feature fixes, coverage key
+
+Three independent changes, three ADRs, three commits. **No scene was downloaded
+or deleted; `data/raw/` is byte-identical at 88 files / 51,305,500 KB, and free
+space is unchanged.**
+
+| Commit | Contents |
+|---|---|
+| `1fd79f1` | `fix(model)` — ADR-38: rolling `min_periods`, `holiday_flag` coercion, contiguity assertion, `compare_baselines` returns `n_scored`. |
+| `0f1e57e` | `fix(signal)` — ADR-37: `low_coverage_dates_all_unobserved`. |
+| `1264366` | `feat(acquisition)` — ADR-36: batched acquisition, additive partials, manifest, transient raw scenes; ADR-15 amended. |
+
+**Suite 433 → 477.** New config keys: `rolling_min_periods_fraction` (0.5),
+`acquisition_batch_scenes` (200), `acquisition_free_space_margin_gib` (100).
+
+**Two contract changes worth knowing about.** `summarize_coverage` renamed a
+return key (ADR-37), and the `scene` dict gained `content_length` (ADR-36) — an
+*additional* field, not a member of `_SCENE_KEYS`, so `download_scene` still
+does not require it.
+
+**Existing tests that had to move, and why.** All 67 `test_raster.py` tests pass
+**unedited** — that was the design goal and the proof the batching semantics did
+not shift. In `test_acquisition.py`, the catalogue fixture gained
+`ContentLength` (it is in every live response, so the fixture was simply less
+faithful than the service) and one assertion of the exact `scene` shape gained
+`content_length`, which is the executable form of the contract ADR-36 changed.
+In `test_model.py` the shared helper gained the new required keyword. Nothing
+was weakened to make a test pass.
+
+### Session 2026-08-19 (earlier) — pre-acquisition diagnostics
 
 No pipeline code changed. This session produced evidence, fixed one notebook
 bug, and drafted one proposed ADR.
@@ -315,41 +354,44 @@ model chain on synthetic data, built a real 4.9 MB dashboard, and measured
 ## 3. Exact Continuation Point
 
 ```text
-NEXT ACTION: a user decision, not an agent task.
+NEXT ACTION: a user decision. Nothing further can be built without one.
 
-Two decisions gate everything, and one of them is new:
+  1. AUTHORIZE THE ACQUISITION (B1) — now the only blocker in front of
+     Phase 1. Storage is handled (B7 / ADR-36) and token expiry is handled
+     (B2 / ADR-27). ~23 batches, 45-63 h, resumable at batch granularity.
+     Before saying go, read § 4C: the acquisition is necessary but not
+     obviously sufficient for Phase 3, and § 4D's loop has never run
+     against the live API.
 
-  1. STORAGE (B7) — the corpus is 2.45 TiB against 792 GiB free.
-     Nothing about the acquisition can proceed until this is answered.
-     The options all trade against other ADRs, so the choice is the
-     user's; this file deliberately proposes none.
+  2. RATIFY OR REJECT ADR-35 (N8) — the Phase 3 stopping rule. Best
+     settled BEFORE a number exists, which is the whole reason it was
+     written early. If ratified, its two-negative-results amendment is
+     still to be drafted.
 
-  2. ACQUISITION AUTHORIZATION (B1) — still deferred, and now
-     conditional on (1). B2 no longer blocks it: notebook 01 was fixed
-     this session and will re-authenticate through a 4,511-scene run.
+  3. SOURCE data/external/china_pmi.csv (B4) — independent of everything
+     above. Phase 4 needs it; it must not be fabricated.
 
-  3. RATIFY OR REJECT ADR-35 (N8) — the Phase 3 stopping rule. Worth
-     settling BEFORE the acquisition runs, which is the entire point of
-     having written it now.
-
-  4. SOURCE data/external/china_pmi.csv (B4) — independent of all of
-     the above. Phase 4 needs it and it must not be fabricated.
-
-Once storage is resolved and the acquisition has run, in order:
-  a. Re-run notebook 02 — regenerates anomaly_daily.parquet on the
-     ADR-29 schema and clears B3.
-  b. Run notebook 03. Expect real PASS/FAIL rows, not BLOCKED.
-  c. Write outputs/models/MODEL_CARD.md from what 03 prints.
-  d. Run notebooks 04 and 05.
+When the acquisition runs, in order:
+  a. Notebook 01, sections 4-5. Watch the FIRST batch closely — that is
+     the real verification of ADR-36. Check that partials appear, the
+     manifest grows, and .nc files are deleted, in that order.
+  b. Notebook 02. This regenerates anomaly_daily.parquet on the ADR-29
+     schema and clears B3. Watch max_gap_interpolation_days, which will
+     execute for the first time on real data (N9).
+  c. Notebook 03. Expect real PASS/FAIL rows, not BLOCKED.
+  d. Write outputs/models/MODEL_CARD.md from what 03 prints.
+  e. Notebooks 04 and 05.
 
 Read first:
-- § 4A (size), § 4B (coverage), § 4C (the hedged read) of this file
-- docs/architecture_decisions.md § ADR-35 (proposed), § ADR-09, § ADR-26
+- § 4D (operating the batch loop), § 4E (the feature fix, measured vs
+  projected), § 4B (coverage), § 4C (the hedged read)
+- docs/architecture_decisions.md § ADR-36, ADR-37, ADR-38; ADR-15 as amended
 ```
 
-Do **not** execute `notebooks/01_data_acquisition.ipynb` — running it *is* the
-acquisition. Do **not** lower `test_start_date`, `roi_qa_pass_rate_threshold`, or
-`min_rois_for_coverage` in response to anything in § 4B.
+Do **not** execute `notebooks/01_data_acquisition.ipynb` to test the loop —
+running it *is* the acquisition. Do **not** lower `test_start_date`,
+`roi_qa_pass_rate_threshold`, `min_rois_for_coverage`, or
+`max_gap_interpolation_days` in response to any measurement.
 
 ---
 
@@ -564,27 +606,139 @@ before any of this is even reachable.
 
 ---
 
+## 4D. ADR-36 — operating the batch loop
+
+Enough detail to run it without re-deriving the design.
+
+```text
+CONFIG            acquisition_batch_scenes           = 200
+                  acquisition_free_space_margin_gib  = 100
+WORKING SET       200 x 598 MB  ~=  117 GiB peak, against 791 GiB free
+TOTAL BATCHES     4,511 scenes / 200  =  23 batches
+ARTIFACTS         data/processed/no2_partials.parquet     (additive partials)
+                  data/processed/acquired_scenes.parquet  (the manifest)
+ENTRY POINT       notebooks/01_data_acquisition.ipynb, sections 4 and 5
+```
+
+**Per-batch order — this is the crash-safety contract, not a style choice:**
+
+```text
+1. require_free_space(batch, RAW_DIR, margin_bytes=...)   refuse if it won't fit
+2. bulk_download(batch, ...)                              token_provider re-auths
+3. build_scene_partials(saved, rois)                      additive sums
+4. append_partials(partials)                              atomic
+5. record_acquired(batch)                                 atomic
+6. delete_batch_files(batch, RAW_DIR)                     only now
+```
+
+**Crash-recovery cost by where it stops:**
+
+| Failure point | Cost |
+|---|---|
+| Before or during 2 | Re-download that batch (~200 scenes, ~72 min) |
+| Between 2 and 4 | Same — the partials were never written |
+| After 4, before 5 | Nothing lost; the batch re-downloads because the manifest never recorded it, and `drop_duplicates` on `scene_id` keeps the manifest clean |
+| After 5, before 6 | Nothing lost; leftover `.nc` files, and a re-run deletes them harmlessly |
+| After 6 | Indistinguishable from success |
+
+The worst case is **one batch of re-download**. Nothing can lose an observation,
+because deletion is strictly last.
+
+**Resume keys on the manifest, never on file presence.** A processed scene's
+`.nc` is gone, so presence would mean "acquired very recently" rather than "not
+yet acquired", and a naive resume would re-fetch all 2.45 TiB. `unacquired()`
+filters on `scene_id`. ADR-15 is **amended** in place to record the move.
+
+**Why the partials are safe.** `build_scene_partials` emits sums
+(`no2_weighted_sum`, `no2_pixel_count`, `qa_pass_count`, `qa_total_count`), never
+means, so partials from different batches combine by summation and a UTC date
+whose scenes straddle a boundary still reconstructs exactly the pixel-count
+weighted mean. `tests/test_raster.py` processes a fixture as one batch and as
+three, with a deliberately straddling date, and compares with
+`assert_frame_equal(rtol=1e-12)`. The tolerance is deliberate: float64 addition
+is not associative, so a strict `==` would fail on correct code.
+
+**The cheapest proof the semantics did not move:** `build_no2_daily` is now a
+thin wrapper over `collapse_partials(build_scene_partials(...))`, and **all 67
+pre-existing `test_raster.py` tests pass unedited.**
+
+---
+
+## 4E. ADR-38 — the feature defect, measured and projected
+
+Two numbers, and they must not be confused.
+
+**MEASURED, on the current pilot `ciai_daily.parquet`:**
+
+```text
+qualifying (non-low-coverage) dates in the pilot:  22 of 1,134
+build_features before the fix                   ->  0 rows
+build_features after  the fix                   ->  2 rows
+```
+
+**Two rows is the expected result and is not evidence the fix failed.** The
+pilot has 22 qualifying dates in total; nothing fills a 28-day window under any
+`min_periods`. This number stays near zero until the acquisition runs.
+
+**PROJECTED, at the ~70% qualification rate, over 2019-01-01 → 2026-08-19:**
+
+```text
+calendar dates in the window            2,788
+rows returned (12 random seeds)         mean 630, min 567, max 691  (22.6%)
+split at test_start_date = 2023-01-01   ~339 train / ~313 test
+```
+
+That is in line with the ~600-row / ~350-250 figure the task projected, so
+nothing here contradicts it. **The 70% rate is itself an
+independence-assuming estimate from winter-only pilot data** (§ 4B) and should
+be read as such — cloud is spatially correlated across a single overpass, so
+real dates will cluster more than independence implies.
+
+**The lag semantics were audited and are CORRECT.** Recorded here so the
+question is not reopened: a positional `.shift(n)` is a calendar-day shift
+*because* `signal.build_ciai_score` emits exactly one row per date over a
+contiguous daily range, including dates where nothing qualified. Do not reindex,
+do not reorder, and do not rewrite lags to count only non-null rows. That
+invariant is now **asserted** rather than assumed — a missing date row raises
+`ModelError` naming the gap.
+
+Two smaller defects went with it: `holiday_flag` used
+`.astype("bool")` on a `.map()` result, and `NaN.astype("bool")` is `True`, so a
+failed lookup silently became a holiday; and `compare_baselines` now returns
+`n_scored`, because pairing its `model_accuracy` with
+`count_scored_rows(y_true, y_pred_model)` fed `compute_binomial_significance` an
+accuracy and a sample size measured over different row sets.
+
+---
+
 ## 4. Open Questions, Blockers, and Gates
 
 ### Blocking
 
-**B1 — The full acquisition needs explicit user authorization.** *(carried,
-now with a hard precondition)*
-Still the user's decision, still deferred. **The prior GO recommendation is
-withdrawn pending B7**: the job does not fit on disk (§ 4A), and no
-authorization should be given until that is resolved. `token_provider` (B2) is
-now fixed, so that condition is met. Corrected scale: **4,511 scenes, 2.45 TiB,
-45–63 h** — not "200+ scenes".
-Reference: ADR-27; § 4A; § 4C.
+**B1 — The full acquisition needs explicit user authorization.** *(carried —
+and now the only thing standing in the way)*
+Still the user's decision, still deferred. Both prior preconditions are now
+met: `token_provider` is fixed (B2) and the storage obstacle is resolved in
+design (B7). Scale: **4,511 scenes, 2.45 TiB fetched but never more than
+~117 GiB held at once, 45–63 h across ~23 batches**.
+What to weigh before saying go: the run is long, the batch loop has never
+executed against the live API (B7), and § 4C's read is that the acquisition is
+**necessary but not obviously sufficient** for Phase 3.
+Reference: ADR-27, ADR-36; § 4A; § 4C; § 4D.
 
-**B7 — The corpus is ~1,671 GiB larger than the free disk.** *(new, blocking B1)*
-2,512 GiB needed against 792 GiB free; free space covers ~33% of the 4,511
-scenes. Measured from 4,511 real `ContentLength` values and cross-checked
-against the 597 MB/scene mean of the 88 files already on disk (§ 4A).
-**Deliberately unresolved here.** Partitioning, streaming-then-discarding raw
-scenes, external storage, and narrowing the ROI set or date window are all
-plausible and all carry consequences for other ADRs — that is **N6**, it is
-open, and the choice is the user's. No scheme is proposed in this file.
+**~~B7 — The corpus is ~1,671 GiB larger than the free disk.~~ RESOLVED IN
+DESIGN, UNEXERCISED IN PRACTICE** — `1264366` (ADR-36).
+The corpus is unchanged at 2,512 GiB against 791 GiB free. What changed is that
+it no longer has to be held at once: scenes are processed 200 at a time
+(~117 GiB) and each batch's `.nc` files are deleted after reduction to additive
+partials, with CDSE as the archive of record. `require_free_space` refuses to
+start a batch that would not fit, sized from exact `ContentLength` values plus a
+100 GiB margin.
+**The caveat matters as much as the resolution: not one batch has ever run
+against the live API.** Every component is unit-tested against stubs and
+`tmp_path` fixtures; no scene was downloaded or deleted this session. Treat the
+first real batch as the actual verification.
+Reference: ADR-36; § 4D.
 
 **~~B2 — Notebook `01` calls `bulk_download` without a `token_provider`.~~
 RESOLVED** this session in `fbf0211`.
@@ -651,12 +805,15 @@ report exactly 8.
 **N5 — `compute_baseline` is O(ROIs × weeks × years) in Python loops.**
 *(carried)*
 
-**N6 — `data/` is 49 GB and will grow several-fold.** *(carried, now
-quantified and escalated)* The "several-fold" is now a measured number:
-**2,512 GiB**, which is 51× what is on disk and 3.2× the free space. N6 has
-stopped being a housekeeping question and become **B7**, a precondition on B1.
-Still no backup story, despite ADR-07 expecting artifacts to survive Colab
-resets.
+**N6 — `data/` storage.** *(carried, reframed by ADR-36)* The raw corpus no
+longer needs to fit: `data/raw/` is now a transient ~117 GiB working set rather
+than a 2,512 GiB archive. What survives of N6 is the *processed* artifacts —
+`no2_partials.parquet`, `acquired_scenes.parquet`, and the three existing
+parquets — which are a few MB but are now the **only** local record of a
+45–63 hour run. ADR-07 expects artifacts to survive a Colab reset and there is
+still no backup story. Losing the manifest costs a full re-download; losing the
+partials costs the same. That is a sharper risk than before, on a smaller
+object.
 
 **N7 — `libomp` was installed on this machine via Homebrew.** *(new)*
 `xgboost` 3.4.0 is in the lockfile and was installed, but could not load:
@@ -673,6 +830,16 @@ result. It is written **now, before any number exists**, for the same reason
 ADR-13 exists. It is marked `PROPOSED — awaiting user approval` and is **not in
 force**; do not cite or act on it until the user ratifies, amends, or rejects it.
 Reference: `docs/architecture_decisions.md` § ADR-35.
+
+**N9 — `max_gap_interpolation_days` has never fired on real data.** *(new)*
+`max_gap_interpolation_days = 3` (ADR-08) interpolates runs of missing days no
+longer than three. On the pilot it executed **zero** times, because the gaps are
+months long, not days (§ 4B). The path is unit-tested but has never run against
+a real series, and it will **first execute during the full acquisition** — on
+data nobody has seen, at the point where the composite is being built. Worth
+watching in the first post-acquisition run of notebook `02`: interpolated rows
+carry `gap=True` and `qa_pass_rate=NaN`, so they must never enter the composite
+(ADR-20).
 
 ### Verification pending
 
@@ -694,6 +861,24 @@ Reference: `docs/architecture_decisions.md` § ADR-35.
 Entries are session 2026-08-19 (Phases 3–5) unless marked otherwise.
 
 ```text
+Batched acquisition:        DESIGNED, UNIT-TESTED, NEVER RUN. Partial/collapse
+                            equivalence proven on a straddling-date fixture
+                            (assert_frame_equal rtol=1e-12); all 67 pre-existing
+                            test_raster.py tests pass unedited. No batch has
+                            touched the live API. This is B7's real status.
+build_features defect:      VERIFIED FIXED — 0 rows -> 237 on a 1,200-day
+                            synthetic series at 70% qualification. On the
+                            pilot: 0 -> 2 rows, which is the expected result
+                            (22 qualifying dates cannot fill a 28-day window).
+                            Projected full-window: ~630 rows, ~339/313 split.
+Lag semantics:              VERIFIED CORRECT by audit — positional shift equals
+                            calendar shift because the composite is one
+                            contiguous row per date. Now asserted, not assumed.
+Coverage key:               VERIFIED FIXED — low_coverage_dates_all_unobserved.
+                            A true interpolated count is NOT derivable from
+                            anomaly_daily and was deliberately not invented.
+Scene downloads/deletions:  VERIFIED ZERO — data/raw unchanged at 88 files /
+                            51,305,500 KB; free space unchanged at 791 GiB.
 Acquisition size:           VERIFIED (2026-08-19, live catalogue) — 4,511 unique
                             OFFL/RPRO scenes, 2,512 GiB, from 4,511 real
                             ContentLength values. Cross-checked: catalogue mean
@@ -714,8 +899,11 @@ B2 (token_provider):        VERIFIED by inspection — notebook 01 cell 10 passe
                             executed.
 Scene downloads this run:   VERIFIED ZERO — data/raw unchanged at 88 files /
                             51,305,500 KB.
-Unit tests:                 VERIFIED — 433 passed (pytest -q), Black clean
-                            across 26 files. Up from 315: +55 test_model,
+Unit tests:                 VERIFIED — 477 passed (pytest -q), Black clean.
+                            Up from 433 this session: +9 test_raster (ADR-36),
+                            +11 test_acquisition (ADR-36), +7 test_model
+                            (ADR-38), +3 test_config, +14 parametrized cases.
+                            Earlier, up from 315: +55 test_model,
                             +28 test_validation, +24 test_viz, +11 test_config.
 Type checking:              VERIFIED (scope-limited) — mypy src/ reports 17
                             errors, every one import-untyped. Zero real type
@@ -760,13 +948,18 @@ Statistical validation:     NOT VERIFIED — and now precisely quantified: 22 of
   has not been measured. `phase-1-2-implementation` is not pushed separately,
   but every one of its commits is an ancestor of what was pushed.
 - **Working tree:** clean at write time.
-- **Commits this session:** `30f31ed`, `3b1e07d`, `b33f2be`, `53eb5b8`, plus the
-  commit carrying this file.
+- **Commits, this session:** `1fd79f1` (ADR-38), `0f1e57e` (ADR-37),
+  `1264366` (ADR-36), plus the commit carrying this file. Earlier sessions:
+  `30f31ed`, `3b1e07d`, `b33f2be`, `53eb5b8`, `0f34526`, `2b8222d`, `a84ad23`,
+  `fbf0211`, `f483471`.
 - **Diff vs `9cadfeb`:** 26 files, +3,802 / −116.
 - **Nothing was committed that `.gitignore` excludes** — no `.env`, no `data/`,
   no `outputs/`, no `.nc`, no keys.
-- **Generated artifacts on disk, not in git:** `data/raw/*.nc` (~49 GB, 87
-  pilot scenes), `data/processed/*.parquet`. `anomaly_daily.parquet` is stale
+- **Generated artifacts on disk, not in git:** `data/raw/*.nc` (88 pilot
+  scenes, 51,305,500 KB — **unchanged this session**),
+  `data/processed/*.parquet`. `no2_partials.parquet` and
+  `acquired_scenes.parquet` do **not** exist yet: they are created by the first
+  batch. Every ADR-36 test wrote to `tmp_path`. `anomaly_daily.parquet` is stale
   against the current schema (B3). `outputs/` is empty — nothing has produced a
   model or figure.
 - **Dependencies unchanged.** `pyproject.toml` and `requirements.lock` were not
@@ -816,6 +1009,8 @@ Recorded so the next instance does not read these as mistakes.
 | What is the target variable? | `docs/machine_learning.md`; ADR-32 |
 | Which PMI series gates Phase 4? | `docs/validation.md`; ADR-33 |
 | What is the anomaly schema? | `docs/data_pipeline.md`; ADR-29 |
+| How does batched acquisition work? | `docs/architecture_decisions.md` § ADR-36; operating detail in § 4D of this file |
+| Why is `data/raw/` deleted as it goes? | ADR-36; `docs/engineering_principles.md` Data Principles |
 | Is there a Phase 3 stopping rule? | `docs/architecture_decisions.md` § ADR-35 — **PROPOSED, not in force** |
 | How big is the acquisition really? | § 4A of this file |
 | Did the ADR-09 coverage check ever run? | § 4B of this file |
@@ -826,10 +1021,9 @@ Recorded so the next instance does not read these as mistakes.
 
 ## 9. Instructions to the Next Claude Code Instance
 
-0. **The acquisition does not fit on disk (§ 4A, B7).** Do not authorize,
-   start, or plan around the full run until the user has resolved storage. Do
-   not propose a partitioning or cleanup scheme in this file — that is N6 and it
-   is the user's decision.
+0. **The batch loop has never run against the live API (§ 4D, B7).** It is
+   unit-tested against stubs only. Do not describe it as proven, and do not
+   start it — that is B1 and it is the user's decision.
 1. **Read `docs/CLAUDE.md` first, then `docs/workflow.md`.** They are the
    process, not background reading.
 2. **Do not treat any Phase 3/4/5 item as passing.** Every one is `BLOCKED` or
@@ -859,3 +1053,12 @@ Recorded so the next instance does not read these as mistakes.
 11. **§ 4B's month data covers January–March only.** Nine months have zero
    observations. Do not infer an annual or seasonal pass rate from it in either
    direction.
+12. **`build_features` returning ~2 rows on pilot data is correct** (§ 4E). The
+   fix is verified against a synthetic series at the projected qualification
+   rate, not against the pilot, which has 22 qualifying dates in total.
+13. **Do not "fix" the lag semantics** (§ 4E, ADR-38). A positional shift is a
+   calendar shift here, deliberately. It is audited, explained, and now
+   asserted.
+14. **Do not delete anything under `data/raw/` by hand.** The deletion path is
+   `acquisition.delete_batch_files`, it runs only after partials and manifest
+   are written, and the 88 pilot scenes are not part of any batch.
