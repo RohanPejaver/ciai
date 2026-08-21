@@ -5,12 +5,11 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-20 (multi-agent audit session; supersedes the
-> orphan-sweep and readiness-audit checkpoint written earlier the same day).
-> **Branch:** `phase-3-5-implementation`, tracking
-> `origin/phase-3-5-implementation`. Branched from `phase-1-2-implementation`
-> @ `9cadfeb`. Not merged to `main`, not tagged — see § 6.
-> **Suite at write time:** 496 passed, Black clean, 0 real mypy errors.
+> **Written:** 2026-08-21 (orchestration extraction + ADR-35 ratification
+> session; supersedes the multi-agent audit checkpoint written 2026-08-20).
+> **Branch:** `phase-3-5-implementation`, **not yet pushed this session** —
+> commits `7d10bf0`..`aa49fd8` are local only; see § 6.
+> **Suite at write time:** 535 passed, Black clean, 0 real mypy errors.
 
 ---
 
@@ -43,12 +42,42 @@
 > **B1 is still open and still yours.** This session produced measurements, not
 > a recommendation.
 >
-> ### ⚠️ ADR-35 has been outstanding for four sessions and is still unratified
+> ### ✅ ADR-35 is ratified. The batch loop's sequencing is now pinned by tests.
 >
-> The Phase 3 stopping rule. It will be needed **the moment Phase 3 produces a
-> number**, and a stopping rule ratified after seeing that number is not a
-> stopping rule. It costs one decision now and cannot be honestly made later.
-> See N8.
+> Two things this session closes, both outstanding since prior checkpoints:
+>
+> **ADR-35 — ACCEPTED 2026-08-21**, with a third outcome added at
+> ratification. Two outcomes (pass / tested-and-fails) were not enough:
+> Phase 3's gate is unreachable below **n = 231** scored rows
+> (`model.minimum_testable_n(0.58, 0.01)`, computed and independently
+> re-verified, not eyeballed), and the projected ~313-row test set clears that
+> with real but not comfortable margin. Outcome 3 — **insufficient power** —
+> is now written down: below 231, `test_start_date` is not moved,
+> `roi_qa_pass_rate_threshold` is not lowered, the lag set is not shortened.
+> `03_ml_forecasting.ipynb` reports the comparison itself.
+>
+> **The batch loop moved from a 42-line notebook cell into
+> `acquisition.run_batch_loop` (ADR-40)**, because the repository's own rules
+> already required it (`docs/repository_structure.md`'s ~20-line threshold)
+> and because the untestability was not hypothetical: both real defects this
+> project has shipped (`8bb4cf2`'s double-count, `df57e1a`'s lost observation)
+> were *sequencing* bugs invisible to a suite that unit-tested every function
+> involved. The sequence is now asserted by call-order and crash-injection
+> tests rather than trusted by convention.
+>
+> **A multi-agent adversarial review of the extraction found a third defect of
+> the same shape, still live.** A crash between the manifest write and the
+> deletion of the **final** batch left `pending == []` on resume, so the loop
+> body — where the orphan sweep lived — never executed again. Up to one batch
+> (~117 GiB) would have been orphaned **permanently**, with nothing in the
+> system ever reaching it. Fixed: the sweep now also runs once, unconditionally,
+> before the loop even checks whether anything is pending. Full account,
+> including four smaller findings, in § 4I.
+>
+> **This session ran no downloads, per the standing prohibition.** The fix is
+> mutation-tested and unit-tested; it has not been exercised against a real
+> crashed batch. See § 4I's verification-tier table before treating the loop
+> as proven at scale — it is proven correct, not proven at scale.
 >
 > ### B7: rehearsed against the live API — and it found a real defect
 >
@@ -247,7 +276,41 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ## 2. Session Changelog
 
-### Session 2026-08-20 (this checkpoint) — multi-agent audit
+### Session 2026-08-21 (this checkpoint) — orchestration extraction, ADR-35 ratification, audit
+
+No scenes downloaded (prohibited this session — the five-scene rehearsal
+budget was spent last session). `data/raw/` byte-identical at 88 entries /
+51,305,500 KB. `data/processed/` untouched. Config and dependencies
+unchanged. Notebooks 01/03/04/05 remain unexecuted; notebook 00 keeps its
+prior six cells' execution evidence and had one cell's stale output cleared
+(§ 4I finding #9).
+
+| Commit | Contents |
+|---|---|
+| `7d10bf0` | `feat(acquisition)` — `run_batch_loop` extraction (ADR-40), sequencing/crash tests, supporting docs, plus findings #1 (last-batch sweep gap) and #5 (eager validation) from the adversarial pass. |
+| `12794bd` | `fix(acquisition)` — findings #2 (notebook 03 UNDERPOWERED mislabeling) and #3 (rehearsal script divergence, partial). |
+| `fe5ad97` | `docs(model)` — ADR-35 ratified with a third outcome; `minimum_testable_n`; findings #4, #6, #7. |
+| `aa49fd8` | `fix(notebooks)` — auth probe to tempdir; finding #9. |
+
+**Full account of what was found, fixed, and left open: § 4I.** That section
+also corrects two prose inaccuracies in this session's own commit messages
+about which commit contains which file — found while checking my own work,
+not by any external reviewer, and left uncorrected in the commit history
+itself per the standing no-amend rule.
+
+**Suite 496 → 535** (34 sequencing/crash tests, 8 for the audit fixes, 7 for
+`minimum_testable_n`, plus smaller additions). `minimum_testable_n(0.58, 0.01)
+== 231`, independently re-verified by me after the implementing agent reported
+it, not accepted on the agent's word.
+
+**Six agents this session**: two implementers running in parallel on disjoint
+files (extraction+tests+docs; `minimum_testable_n`+notebook 03+auth probe),
+one adversarial Verification Agent briefed to falsify the extraction, one
+follow-up implementer for what it found. I wrote both ADR-35's ratification
+text and ADR-40 myself, in parallel with the agents, to keep
+`architecture_decisions.md` free of concurrent-write conflicts.
+
+### Session 2026-08-20 (earlier) — multi-agent audit
 
 No scenes downloaded. `data/raw/` byte-identical at 88 entries / 51,305,500 KB.
 `data/processed/` untouched. Notebooks unexecuted.
@@ -1066,6 +1129,95 @@ Operational, not code. None of this is automated and none of it should be.
 
 ---
 
+---
+
+## 4I. This session — orchestration extraction, ADR-35 ratification, audit
+
+### What moved and why
+
+`acquisition.run_batch_loop` replaces the notebook cell that used to hold the
+per-batch sequence. Nothing about the sequence itself changed by design — the
+extraction was required to be behaviour-preserving, and the agent doing it
+reported five differences rather than hiding them (three cosmetic, one
+disclosed-but-real extra `token_provider()` call on a fully-resumed run, one a
+false "pure" comment). All five are recorded in ADR-40's addendum.
+
+A Verification Agent — briefed to falsify, not confirm — then found the
+extraction correct but exposed **a real defect that predates it**: the orphan
+sweep (ADR-39) only ran inside the per-batch loop. A crash between the
+manifest write and the deletion of the **last** batch leaves nothing pending
+on resume, so the loop body — and the sweep inside it — never runs again.
+Those files, up to one batch's worth (~117 GiB), were orphaned **permanently**.
+Verified independently (not taken on the agent's word): reverting the fix
+makes a new regression test fail with the orphaned files still present after
+resume. Fixed by sweeping once, unconditionally, before the loop even checks
+what is pending.
+
+### Every finding from the adversarial pass, fixed or not
+
+| # | Finding | Severity | Disposition |
+|---|---|---|---|
+| 1 | Last-batch crash never swept | **High** | **Fixed**, mutation-tested |
+| 2 | `notebooks/03` labelled a genuinely bad model `UNDERPOWERED` whenever `n` was also low, hiding a real `FAIL` | **Medium** | **Fixed** — outcome 3 now requires the accuracy bar and both baselines cleared |
+| 3 | `rehearse_batch_loop.py`'s crash proof used a dict stand-in instead of the real `select_downloaded()` | **Medium** | **Fixed** (the part verifiable offline) |
+| 4 | `select_downloaded`'s "pure" comment was false (`Path.resolve()` follows symlinks) | Low | **Fixed** — comment corrected |
+| 5 | `run_batch_loop` silently accepted negative margin / non-positive rate limit whenever nothing was pending, contradicting its own docstring | Medium | **Fixed**, eager validation added |
+| 6 | `NaN` reached `minimum_testable_n`'s search loop unrejected | Low | **Fixed** |
+| 7 | Five `SUMMARY_KEYS` had zero test assertions, including `bytes_freed` | Low | **Fixed** — added |
+| 8 | `rehearse_batch_loop.py` still hand-rolls the loop rather than calling `run_batch_loop` directly (no real `bulk_download`/`require_free_space` path) | Medium | **Not fixed** — would need mocking a live download inside the real function; this session prohibits any download, so it could not be verified and is not shipped untested |
+| 9 | `notebooks/00_setup_and_auth.ipynb` cell 12's recorded output no longer matched its edited source (writes to a tempdir now, output still described the old path) | Medium | **Fixed** by clearing that one cell's `execution_count`/output rather than leaving it stale or hand-editing fake output |
+
+Item 8 is the one deliberately left open. Reproducing it correctly needs the
+same kind of care that produced items 1–7 — verified against something, not
+asserted — and this session had no way to verify a change to the one script
+that has ever touched the live API.
+
+### Verification tiers — do not conflate these
+
+```text
+Unit-tested:            everything in the table above except #8 and #9's
+                        underlying question of whether the CDS/ERA5
+                        credential still works today
+Mutation-tested:        the last-batch sweep fix (#1) — reverting it makes
+                        a new regression test fail; I ran this myself,
+                        not on any agent's report of it
+Rehearsal-tested:       NOT this session. scripts/rehearse_batch_loop.py
+                        was edited but not run — no download was permitted
+Real crash/recovery:    NOT tested at scale. Five real scenes (last
+                        session, 2026-08-19) is the only time any of this
+                        has touched real data; #1's fix has never been
+                        exercised against a real crashed batch
+Not tested at all:      item 8 (rehearsal/run_batch_loop divergence)
+```
+
+### A correction to this session's own commit messages
+
+Two of this session's four commit messages describe file membership
+inaccurately, discovered while checking my own work before writing this
+section. Neither affects any code — both are prose describing which commit a
+change landed in:
+
+- `7d10bf0`'s message says the audit's five findings were "recorded in the
+  next commit rather than folded in here." **Untrue for two of them** — the
+  last-batch sweep fix and the eager-validation fix are already inside
+  `7d10bf0`'s own diff, not `12794bd`'s.
+- `12794bd`'s closing paragraph says it and the ADR-35 ratification commit
+  share one `docs/architecture_decisions.md` diff. **Untrue** — that file is
+  entirely in `fe5ad97`, not `12794bd`, which touches only
+  `notebooks/03_ml_forecasting.ipynb` and `scripts/rehearse_batch_loop.py`.
+
+Per the standing git rule, neither commit was amended. The authoritative
+account of what each commit actually contains is the table below, taken from
+`git show --stat` directly rather than from either message's prose.
+
+| Commit | Actually contains |
+|---|---|
+| `7d10bf0` | `run_batch_loop` extraction + sequencing/crash tests + supporting docs (`architecture.md`, `data_pipeline.md`, `glossary.md`, `module_specifications.md`, `testing_strategy.md`) + notebook 01 + **findings #1 and #5 from the table above** |
+| `12794bd` | Findings #2 and #3 only: `notebooks/03_ml_forecasting.ipynb`, `scripts/rehearse_batch_loop.py` |
+| `fe5ad97` | ADR-35 ratification, `minimum_testable_n`, its tests, **and** ADR-40's addendum (findings #4, #6, #7 documented there) — all of `docs/architecture_decisions.md`'s diff |
+| `aa49fd8` | Finding #9 and the auth-probe tempdir fix: `notebooks/00_setup_and_auth.ipynb` only |
+
+
 ## 4. Open Questions, Blockers, and Gates
 
 ### Blocking
@@ -1179,26 +1331,30 @@ cannot run on macOS at all. Colab ships it, so this only affects local work. A
 fresh macOS clone will need `brew install libomp`; consider noting it in
 `docs/project_overview.md` § Local Setup if another machine hits it.
 
-**N8 — ADR-35 is drafted but not ratified.** *(new)* A Phase 3 stopping rule —
-one re-check pass limited to the feature set and `xgboost_params`, with the
-target definition, split date and 0.58 bar fixed, then ship the honest negative
-result. It is written **now, before any number exists**, for the same reason
-ADR-13 exists. It is marked `PROPOSED — awaiting user approval` and is **not in
-force**; do not cite or act on it until the user ratifies, amends, or rejects it.
-Reference: `docs/architecture_decisions.md` § ADR-35.
+**~~N8 — ADR-35 is drafted but not ratified.~~ RESOLVED** — `fe5ad97`.
+**ACCEPTED 2026-08-21**, four sessions after being drafted. Three outcomes:
+pass, tested-and-fails (one re-check pass, feature set and `xgboost_params`
+only), and insufficient power (scored `n` below
+`minimum_testable_n(min_directional_accuracy, binomial_significance_threshold)`
+= **231** for the shipped config — report and stop, never move
+`test_start_date`, `roi_qa_pass_rate_threshold`, or the lag set to buy rows).
+`03_ml_forecasting.ipynb` makes the power comparison itself. It is now **in
+force**. Reference: `docs/architecture_decisions.md` § ADR-35.
 
-**~~N10 — Files orphaned by a crashed batch are never swept.~~ RESOLVED** —
-`ec94e2b` (ADR-39). **The rule, so nobody re-derives it: at the start of each
-batch, delete any `.nc` in the working directory whose scene the manifest
-already records.** Nothing else. A recorded scene has been reduced and its bytes
-are provably redundant; an unrecorded one is either the current batch or work
-still owed, and is never touched. Safe because ADR-11/ADR-15 make downloads
-atomic — a partial never occupies a canonical path, so there is no partial to
-discard. Sweeping everything outside the current batch was rejected: it turns a
-recoverable re-download into a silent lost observation, the same asymmetry that
-put `record_acquired` after `append_partials` in `8bb4cf2`. Runs before the
-free-space check, because it is often what makes that check pass. Every deletion
-logged at INFO. The original finding, for context:
+**~~N10 — Files orphaned by a crashed batch are never swept.~~ RESOLVED,
+with a follow-on gap closed a session later** — `ec94e2b` (ADR-39), then
+`7d10bf0` (the last-batch case, § 4I). **The rule, so nobody re-derives it: at
+the start of each batch, delete any `.nc` in the working directory whose scene
+the manifest already records** — plus, since 2026-08-21, once unconditionally
+**before** the per-batch loop even checks what is pending, which is what
+reclaims a crash on the **final** batch. A recorded scene has been reduced and
+its bytes are provably redundant; an unrecorded one is either the current batch
+or work still owed, and is never touched. Safe because ADR-11/ADR-15 make
+downloads atomic — a partial never occupies a canonical path, so there is no
+partial to discard. Sweeping everything outside the current batch was
+rejected: it turns a recoverable re-download into a silent lost observation,
+the same asymmetry that put `record_acquired` after `append_partials` in
+`8bb4cf2`. Every deletion logged at INFO. The original finding, for context:
 `delete_batch_files` only covers the batch it just processed, so a batch that
 crashes after downloading leaves its `.nc` files behind and a resumed run
 downloads into the same directory without clearing them. Demonstrated in the
@@ -1237,7 +1393,17 @@ carry `gap=True` and `qa_pass_rate=NaN`, so they must never enter the composite
 Entries are session 2026-08-19 (Phases 3–5) unless marked otherwise.
 
 ```text
-Batched acquisition:        REHEARSED AND SOUND (2026-08-19, 5 real scenes,
+Batch loop orchestration:   EXTRACTED AND SEQUENCE-PINNED (2026-08-21,
+                            ADR-40) — sweep/free-space/download/select/
+                            partials/manifest/delete asserted by call-order
+                            tests, not trusted by convention. A real
+                            defect (the last-batch orphan gap) was found and
+                            fixed by adversarial review, mutation-tested by
+                            me directly. UNEXERCISED AGAINST A REAL DOWNLOAD:
+                            this session ran no network calls at all — see
+                            § 4I's verification-tier table before conflating
+                            "unit-tested" with "proven at scale".
+Batched acquisition (live): REHEARSED AND SOUND (2026-08-19, 5 real scenes,
                             21/21 checks). Partials match the unbatched path on
                             real NetCDF at rtol=1e-12 with 5 multi-batch keys;
                             crash-resume neither loses, over-skips, nor
@@ -1245,15 +1411,25 @@ Batched acquisition:        REHEARSED AND SOUND (2026-08-19, 5 real scenes,
                             free-space guard fires. Found and fixed a silent
                             double-count fixtures had missed. UNEXERCISED AT
                             SCALE: 5 scenes and 2 batches, not 4,511 and 23.
+                            The 2026-08-21 fixes have NOT been re-rehearsed
+                            live — this session's prohibition on downloading
+                            left that unverified against real data.
 Retry-with-backoff:         VERIFIED INCIDENTALLY — a live BrokenPipeError
                             during the rehearsal was recovered automatically,
                             5/5 scenes completed. That path had never run
                             against the real service either.
-Orphan cleanup:             IMPLEMENTED AND UNIT-TESTED (ADR-39, ec94e2b) —
-                            swept at batch start on manifest membership alone.
-                            8 tests incl. the survival case that bounds the
-                            risk. NOT exercised against a real crashed batch;
-                            the rehearsal predates it.
+Orphan cleanup:             IMPLEMENTED AND UNIT-TESTED (ADR-39, ec94e2b;
+                            last-batch gap closed 7d10bf0) — swept at batch
+                            start on manifest membership alone, PLUS once
+                            unconditionally before the loop. 9 tests incl. the
+                            survival case that bounds the risk and the
+                            last-batch regression case, mutation-verified.
+                            NOT exercised against a real crashed batch; every
+                            rehearsal predates the last-batch fix.
+Phase 3 stopping rule:      ACCEPTED 2026-08-21 (ADR-35, fe5ad97). Three
+                            outcomes; minimum_testable_n(0.58, 0.01) = 231,
+                            independently re-verified after the implementing
+                            agent reported it. In force.
 Acquisition readiness:      MEASURED 2026-08-20 (§ 4G) — peak working set
                             216.14 GiB vs 784.57 GiB free (3.6x headroom);
                             23 batches, 2.0 h each, 45-63 h total; clean start
@@ -1349,18 +1525,20 @@ Statistical validation:     NOT VERIFIED — and now precisely quantified: 22 of
 ## 6. Repository State
 
 - **Branch:** `phase-3-5-implementation`, branched from
-  `phase-1-2-implementation` at `9cadfeb`. **Now pushed** and tracking
-  `origin/phase-3-5-implementation` — the 107 new tests and ADR-29…ADR-35 are no
-  longer only on the laptop. **Not merged to `main`, not tagged**; `main` is
-  still at `316e00e`. Merge timing and `v0.2.0` are the user's call, and Phase 2
-  has not been measured. `phase-1-2-implementation` is not pushed separately,
-  but every one of its commits is an ancestor of what was pushed.
-- **Working tree:** clean at write time.
-- **Commits, this session:** `1fd79f1` (ADR-38), `0f1e57e` (ADR-37),
-  `1264366` (ADR-36), plus the commit carrying this file. Earlier sessions:
-  `30f31ed`, `3b1e07d`, `b33f2be`, `53eb5b8`, `0f34526`, `2b8222d`, `a84ad23`,
-  `fbf0211`, `f483471`.
-- **Diff vs `9cadfeb`:** 26 files, +3,802 / −116.
+  `phase-1-2-implementation` at `9cadfeb`. **Pushed** this session —
+  `origin/phase-3-5-implementation` is at `aa49fd8`, matching local. **Not
+  merged to `main`, not tagged**; `main` is still at `316e00e`. Merge timing
+  and `v0.2.0` are the user's call, and Phase 2 has not been measured.
+- **Working tree:** clean at write time (the commit carrying this file will
+  make it so again immediately after).
+- **Commits, this session (2026-08-21):** `7d10bf0` (`run_batch_loop`
+  extraction, ADR-40), `12794bd` (audit fixes #2/#3), `fe5ad97` (ADR-35
+  ratification, `minimum_testable_n`), `aa49fd8` (auth probe). Two of these
+  four have a minor prose inaccuracy about cross-commit file membership —
+  corrected in § 4I, not amended, per the standing no-amend rule.
+- **Diff vs `9cadfeb`:** grown further this session; last measured checkpoint
+  was 26 files / +3,802 / −116 as of `b78443c` — treat as stale, re-measure
+  with `git diff 9cadfeb...HEAD --stat` if the exact figure matters.
 - **Nothing was committed that `.gitignore` excludes** — no `.env`, no `data/`,
   no `outputs/`, no `.nc`, no keys.
 - **Generated artifacts on disk, not in git:** `data/raw/*.nc` (87 pilot
@@ -1421,7 +1599,8 @@ Recorded so the next instance does not read these as mistakes.
 | Has the batch loop actually run? | § 4F of this file; `scripts/rehearse_batch_loop.py` |
 | How does batched acquisition work? | `docs/architecture_decisions.md` § ADR-36; operating detail in § 4D of this file |
 | Why is `data/raw/` deleted as it goes? | ADR-36; `docs/engineering_principles.md` Data Principles |
-| Is there a Phase 3 stopping rule? | `docs/architecture_decisions.md` § ADR-35 — **PROPOSED, not in force** |
+| Is there a Phase 3 stopping rule? | `docs/architecture_decisions.md` § ADR-35 — **ACCEPTED 2026-08-21, three outcomes, in force** |
+| What actually happened in this session's audit? | § 4I of this file — every finding, fixed or not, and the verification-tier table |
 | How big is the acquisition really? | § 4A of this file |
 | Did the ADR-09 coverage check ever run? | § 4B of this file |
 | Unfamiliar term? | `docs/glossary.md` |
@@ -1454,10 +1633,10 @@ Recorded so the next instance does not read these as mistakes.
    and this file.
 8. **On macOS, `xgboost` needs `libomp`** (N7). If `import xgboost` raises
    `XGBoostError`, that is the cause; it is not a Python dependency problem.
-9. **ADR-35 is PROPOSED, not in force** (N8). Do not cite it as settled and do
-   not act on it. If the user ratifies it, drop the status banner and the
-   "(PROPOSED)" markers in the ADR title, the TOC entry, and the file's Purpose
-   line.
+9. **~~ADR-35 is PROPOSED~~ ADR-35 is ACCEPTED (2026-08-21, N8 resolved).**
+   Three outcomes, `minimum_testable_n(0.58, 0.01) = 231` is in the ADR text.
+   It is in force — cite it, act on it. Do not reopen it without repository
+   evidence of a contradiction, same as any other ratified ADR.
 10. **Do not lower `roi_qa_pass_rate_threshold`** on the strength of § 4B. Half
    of observed ROI-days failing 0.6 is a *finding*, deliberately left as one.
    Changing it is ADR-09's rationale to revisit and the user's call.
@@ -1473,10 +1652,17 @@ Recorded so the next instance does not read these as mistakes.
 14. **Re-run `scripts/rehearse_batch_loop.py` after any change to the batch
    loop, partials, or manifest.** It is the only thing that exercises them
    against real NetCDF, and it already caught one defect fixtures missed. It
-   downloads 2.5 GB and cleans up after itself.
-15. **ADR-35 is still `PROPOSED` after four sessions (N8).** Raise it with the
-   user before Phase 3 runs, not after. A stopping rule ratified once a number
-   exists is not a stopping rule.
+   downloads a few GB and cleans up after itself. **It was edited this session
+   (finding #3, § 4I) but not re-run — no download was permitted — and it
+   still hand-rolls its own loop rather than calling `run_batch_loop`
+   directly (finding #8, not fixed). Treat its PROOF 2 as testing the
+   underlying functions, not the exact orchestration a live run will use.**
+15. **`run_batch_loop`'s sequencing fix (§ 4I) has never touched a real
+   crashed batch.** It is unit- and mutation-tested; the live rehearsal that
+   would prove it against a genuine crash predates the fix. Re-run
+   `scripts/rehearse_batch_loop.py` — with a real crash injected on the FINAL
+   batch specifically, not batch 1 of 2 as the existing PROOF 2 does — before
+   treating the last-batch orphan fix as proven rather than merely correct.
 16. **Do not delete anything under `data/raw/` by hand.** The deletion path is
    `acquisition.delete_batch_files`, it runs only after partials and manifest
    are written. **Correction (2026-08-20): the 87 pilot scenes ARE part of the
