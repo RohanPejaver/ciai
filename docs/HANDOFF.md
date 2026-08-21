@@ -5,17 +5,36 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-19 (live-rehearsal session; supersedes the
-> batched-acquisition checkpoint written earlier the same day).
+> **Written:** 2026-08-20 (orphan-sweep and readiness-audit session;
+> supersedes the live-rehearsal checkpoint).
 > **Branch:** `phase-3-5-implementation`, tracking
 > `origin/phase-3-5-implementation`. Branched from `phase-1-2-implementation`
 > @ `9cadfeb`. Not merged to `main`, not tagged — see § 6.
-> **Suite at write time:** 480 passed, Black clean, 0 real mypy errors.
+> **Suite at write time:** 488 passed, Black clean, 0 real mypy errors.
 
 ---
 
 ## 0. The one-paragraph version
 
+> ### The code is ready. What remains is a decision.
+>
+> N10 is closed (ADR-39): **at the start of each batch, delete any `.nc` whose
+> scene the manifest already records.** Every technical blocker in front of the
+> acquisition is now resolved, rehearsed, or measured. The readiness numbers are
+> in § 4G — peak working set **216 GiB against 785 GiB free (3.6× headroom)**,
+> **23 batches**, **2.0 h per batch**, **45–63 h total**, clean start confirmed,
+> credentials live.
+>
+> **B1 is still open and still yours.** This session produced measurements, not
+> a recommendation.
+>
+> ### ⚠️ ADR-35 has been outstanding for four sessions and is still unratified
+>
+> The Phase 3 stopping rule. It will be needed **the moment Phase 3 produces a
+> number**, and a stopping rule ratified after seeing that number is not a
+> stopping rule. It costs one decision now and cannot be honestly made later.
+> See N8.
+>
 > ### B7: rehearsed against the live API — and it found a real defect
 >
 > **Status: rehearsed, defect found, fixed, re-rehearsed clean. 21/21 checks
@@ -213,7 +232,25 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ## 2. Session Changelog
 
-### Session 2026-08-19 (this checkpoint) — live batch-loop rehearsal
+### Session 2026-08-20 (this checkpoint) — orphan sweep and readiness audit
+
+No scenes downloaded. `data/raw/` byte-identical at 88 entries / 51,305,500 KB;
+`data/processed/` never written to. One catalogue enumeration (metadata only,
+~4,600 records) to size the peak batch exactly, and one token check.
+
+| Commit | Contents |
+|---|---|
+| `ec94e2b` | `feat(acquisition)` — ADR-39's orphan sweep, eight tests, docs, notebook `01` step 0. |
+| *(this)* | `docs` — § 4G readiness audit, § 4H operational checklist, N10 resolved. |
+
+**Suite 480 → 488.** The survival test was written first and deliberately kept
+first in its section: it is what bounds the risk of a delete loop running
+unattended for 46 hours.
+
+**Task 2 produced no code.** The readiness audit is measurement, and its output
+is § 4G.
+
+### Session 2026-08-19 (earlier) — live batch-loop rehearsal
 
 Five real scenes downloaded into `data/rehearsal/` under a narrow, explicit
 authorization, and deleted. **`data/raw/` byte-identical at 88 entries /
@@ -387,11 +424,13 @@ NEXT ACTION: a user decision. Nothing further can be built without one.
      Storage is handled (B7 / ADR-36), token expiry is handled (B2 /
      ADR-27), and the loop is now rehearsed end to end on real scenes
      (§ 4F). ~23 batches, 45-63 h, resumable at batch granularity.
-     Two things to weigh first: § 4C's read that the acquisition is
-     necessary but not obviously sufficient for Phase 3, and N10 — a
-     crashed batch leaves ~117 GiB of orphaned .nc files that nothing
-     sweeps. Decide the sweep rule before a long unattended run, not
-     during one.
+     Everything technical is now done: storage (ADR-36), token expiry
+     (ADR-27), orphan accumulation (ADR-39), and a live rehearsal that
+     found and fixed a corruption defect. The readiness numbers are in
+     § 4G and the operational checklist in § 4H.
+     One thing to weigh first, and it is not technical: § 4C's read that
+     the acquisition is necessary but NOT obviously sufficient for
+     Phase 3.
 
   2. RATIFY OR REJECT ADR-35 (N8) — the Phase 3 stopping rule. Best
      settled BEFORE a number exists, which is the whole reason it was
@@ -850,6 +889,127 @@ still catch a scene left behind.
 
 ---
 
+## 4G. ACQUISITION READINESS AUDIT — the numbers for the B1 decision
+
+Measured 2026-08-20. **This section is measurement, not a recommendation.** It
+deliberately contains no opinion on whether to run.
+
+### 1. Working set vs free space
+
+```text
+free space now                  :   784.57 GiB   shutil.disk_usage
+largest batch ContentLength sum :   116.14 GiB   exact, batch #20 of 23
+acquisition_free_space_margin   :   100.00 GiB   config
+PEAK WORKING SET REQUIREMENT    :   216.14 GiB
+HEADROOM                        :   568.42 GiB   (3.6x)                FITS
+```
+
+The peak is the *largest single batch*, not the corpus: raw scenes are deleted
+after reduction (ADR-36) and orphans are swept at batch start (ADR-39), so the
+2.45 TiB corpus never lands on disk at once. Sized from the catalogue's exact
+`ContentLength` values per batch, not from a mean scene size.
+
+### 2. Batches and wall time
+
+```text
+scenes                     :  4,513         unique OFFL/RPRO, 2019-01-01..2026-08-20
+acquisition_batch_scenes   :    200         config
+batches                    :     23         last holds 113
+cdse_rate_limit_per_hour   :    100         = 36 s/scene
+PER BATCH                  :    2.0 h       <- the unattended stretch
+TOTAL at the rate limit    :   45.1 h       (1.9 days)
+TOTAL at pilot ~50 s/scene :   62.7 h       (2.6 days)
+corpus                     :  2,513 GiB     (2.45 TiB)
+```
+
+**The scene count moved from 4,511 to 4,513 in one day** — CDSE publishes
+continuously, so the corpus grows by roughly 2 scenes/day and the plan is built
+fresh from the catalogue at run time rather than from any figure recorded here.
+
+### 3. Clean start — confirmed
+
+```text
+data/processed/acquired_scenes.parquet   ABSENT
+data/processed/no2_partials.parquet      ABSENT
+load_manifest() -> 0 rows; unacquired() would return all 4,513 scenes
+```
+
+The rehearsal left nothing behind. The first run begins at batch 1, not part-way
+through a resumed state.
+
+### 4. State of `data/processed/`
+
+```text
+no2_daily.parquet       4,536 rows   2019-01-29 -> 2022-03-07    pilot only
+anomaly_daily.parquet   4,536 rows   2019-01-29 -> 2022-03-07    STALE SCHEMA
+ciai_daily.parquet      1,134 rows   2019-01-29 -> 2022-03-07    pilot only
+```
+
+`anomaly_daily.parquet` is missing `wind_speed_ms` and so predates ADR-29;
+`build_features` raises `ModelError` against it. **This does not block the
+acquisition**, which writes `no2_daily.parquet` only. It is regenerated by the
+next run of `02_signal_engineering.ipynb` (B3).
+
+### 5. Credential readiness
+
+```text
+load_env()           OK — CDSE_USERNAME, CDSE_PASSWORD, CDS_API_KEY all set
+CDSE token endpoint  OK — responded with a valid token
+```
+
+No credential or token value was printed, logged, or stored, and no catalogue
+query was issued for this check. **Not verified here:** the CDS/ERA5 credential,
+which gates Phase 2's wind correction rather than the acquisition. Last
+confirmed live 2026-08-19.
+
+### 6. Blocker ledger — what blocks what
+
+| Item | Blocks the acquisition? | Blocks what instead |
+|---|---|---|
+| **B1** authorization | **YES — the only one** | — |
+| B3 stale `anomaly_daily` schema | No | Phase 2 re-run, then Phase 3 |
+| B4 `china_pmi.csv` absent | **No — fully independent** | **Phase 4 only** |
+| B5 notebooks `03`–`05` unexecuted | No | Phases 3–5, pending data |
+| B6 MODEL_CARD not written | No | Phase 3 completion |
+| P0-1 Colab install unverified | **No — fully independent** | **Phase 0 only** |
+| N8 ADR-35 unratified | No | Phase 3 interpretation |
+| ~~B2~~, ~~B7~~, ~~N10~~ | Resolved | — |
+
+**B4 and P0-1 are worth calling out.** Neither has anything to do with the
+acquisition: `china_pmi.csv` is a user-sourced file that Phase 4 needs, and
+P0-1 is a Colab environment check. Both can be done before, during, or after the
+run, or not at all without affecting it.
+
+---
+
+## 4H. What the user must do before starting
+
+Operational, not code. None of this is automated and none of it should be.
+
+- **Disable system sleep for the whole run.** On macOS the run dies with the
+  machine: `caffeinate -i` in front of the command, or Settings → Displays →
+  "Prevent automatic sleeping on power adapter". A laptop that sleeps at batch 9
+  wastes the download in flight, though nothing already recorded is lost.
+- **Expect to shepherd it, not to start it and walk away.** 45–63 hours is two
+  to three days. ADR-07 anticipates session resets; the design survives them, but
+  somebody has to notice and restart.
+- **The safe interrupt point is a batch boundary, and they arrive every ~2.0
+  hours.** Interrupting mid-batch costs at most that batch's downloads —
+  re-downloaded on resume, never lost, because the manifest only records a batch
+  after its partials are safely written. There is no need to wait for a "good"
+  moment: the loop is designed so that any moment is recoverable.
+- **Keep an eye on the sweep line in the log.** It normally reports nothing.
+  Reclaimed bytes at batch start mean a previous batch crashed after
+  downloading — worth knowing, even though the loop handles it.
+- **Do not delete anything under `data/raw/` by hand while it runs.** The 88
+  pilot scenes are not part of the acquisition's working set, and the sweep will
+  not touch them, but a manual deletion during a run is indistinguishable from
+  corruption after the fact.
+- **Budget for ~2.5 TiB of download traffic**, not storage — the disk peak is
+  216 GiB, but every one of those bytes crosses the network.
+
+---
+
 ## 4. Open Questions, Blockers, and Gates
 
 ### Blocking
@@ -971,7 +1131,18 @@ ADR-13 exists. It is marked `PROPOSED — awaiting user approval` and is **not i
 force**; do not cite or act on it until the user ratifies, amends, or rejects it.
 Reference: `docs/architecture_decisions.md` § ADR-35.
 
-**N10 — Files orphaned by a crashed batch are never swept.** *(new)*
+**~~N10 — Files orphaned by a crashed batch are never swept.~~ RESOLVED** —
+`ec94e2b` (ADR-39). **The rule, so nobody re-derives it: at the start of each
+batch, delete any `.nc` in the working directory whose scene the manifest
+already records.** Nothing else. A recorded scene has been reduced and its bytes
+are provably redundant; an unrecorded one is either the current batch or work
+still owed, and is never touched. Safe because ADR-11/ADR-15 make downloads
+atomic — a partial never occupies a canonical path, so there is no partial to
+discard. Sweeping everything outside the current batch was rejected: it turns a
+recoverable re-download into a silent lost observation, the same asymmetry that
+put `record_acquired` after `append_partials` in `8bb4cf2`. Runs before the
+free-space check, because it is often what makes that check pass. Every deletion
+logged at INFO. The original finding, for context:
 `delete_batch_files` only covers the batch it just processed, so a batch that
 crashes after downloading leaves its `.nc` files behind and a resumed run
 downloads into the same directory without clearing them. Demonstrated in the
@@ -1022,9 +1193,16 @@ Retry-with-backoff:         VERIFIED INCIDENTALLY — a live BrokenPipeError
                             during the rehearsal was recovered automatically,
                             5/5 scenes completed. That path had never run
                             against the real service either.
-Orphan cleanup:             NOT IMPLEMENTED — files from a crashed batch are
-                            never swept (N10). Demonstrated, reported, not
-                            fixed.
+Orphan cleanup:             IMPLEMENTED AND UNIT-TESTED (ADR-39, ec94e2b) —
+                            swept at batch start on manifest membership alone.
+                            8 tests incl. the survival case that bounds the
+                            risk. NOT exercised against a real crashed batch;
+                            the rehearsal predates it.
+Acquisition readiness:      MEASURED 2026-08-20 (§ 4G) — peak working set
+                            216.14 GiB vs 784.57 GiB free (3.6x headroom);
+                            23 batches, 2.0 h each, 45-63 h total; clean start
+                            confirmed (manifest and partials absent);
+                            CDSE credentials live.
 build_features defect:      VERIFIED FIXED — 0 rows -> 237 on a 1,200-day
                             synthetic series at 70% qualification. On the
                             pilot: 0 -> 2 rows, which is the expected result
@@ -1058,7 +1236,9 @@ B2 (token_provider):        VERIFIED by inspection — notebook 01 cell 10 passe
                             executed.
 Scene downloads this run:   VERIFIED ZERO — data/raw unchanged at 88 files /
                             51,305,500 KB.
-Unit tests:                 VERIFIED — 480 passed (pytest -q), Black clean.
+Unit tests:                 VERIFIED — 488 passed (pytest -q), Black clean.
+                            Up from 480: +8 test_acquisition for the ADR-39
+                            orphan sweep.
                             Up from 477: +3 test_raster for the ADR-36
                             double-count defect and the partials identity.
                             Earlier, up from 433: +9 test_raster (ADR-36),
@@ -1170,6 +1350,7 @@ Recorded so the next instance does not read these as mistakes.
 | What is the target variable? | `docs/machine_learning.md`; ADR-32 |
 | Which PMI series gates Phase 4? | `docs/validation.md`; ADR-33 |
 | What is the anomaly schema? | `docs/data_pipeline.md`; ADR-29 |
+| Is the acquisition ready to start? | § 4G (numbers) and § 4H (what you must do) of this file |
 | Has the batch loop actually run? | § 4F of this file; `scripts/rehearse_batch_loop.py` |
 | How does batched acquisition work? | `docs/architecture_decisions.md` § ADR-36; operating detail in § 4D of this file |
 | Why is `data/raw/` deleted as it goes? | ADR-36; `docs/engineering_principles.md` Data Principles |
@@ -1226,6 +1407,9 @@ Recorded so the next instance does not read these as mistakes.
    loop, partials, or manifest.** It is the only thing that exercises them
    against real NetCDF, and it already caught one defect fixtures missed. It
    downloads 2.5 GB and cleans up after itself.
-15. **Do not delete anything under `data/raw/` by hand.** The deletion path is
+15. **ADR-35 is still `PROPOSED` after four sessions (N8).** Raise it with the
+   user before Phase 3 runs, not after. A stopping rule ratified once a number
+   exists is not a stopping rule.
+16. **Do not delete anything under `data/raw/` by hand.** The deletion path is
    `acquisition.delete_batch_files`, it runs only after partials and manifest
    are written, and the 88 pilot scenes are not part of any batch.
