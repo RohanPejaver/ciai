@@ -32,6 +32,11 @@ import requests
 from src.config import PROJECT_ROOT
 from src.io_utils import write_parquet_atomic
 
+# run_batch_loop reduces each batch to partials before deleting it, so the
+# orchestrator has to reach into raster.py. Not a cycle: raster.py imports only
+# config.py and io_utils.py, and nothing in it imports acquisition.py.
+from src.raster import append_partials, build_scene_partials
+
 LOGGER = logging.getLogger(__name__)
 
 # The OData product catalogue. The older resto/OpenSearch API returns 404 for
@@ -60,6 +65,7 @@ ACCEPTED_PROCESSING_MODES = ("OFFL", "RPRO")
 
 _DATE_FORMAT = "%Y-%m-%d"
 _SECONDS_PER_HOUR = 3600
+_GIB = 1024**3
 
 # Operational constants for talking to CDSE. These are transport mechanics, not
 # analysis parameters: none of them can change a value in no2_daily.parquet, so
@@ -914,6 +920,266 @@ def delete_batch_files(scenes: list[dict], dest_dir: Path) -> int:
         "Deleted %d scene file(s), reclaiming %.1f GiB", len(scenes), freed / 1024**3
     )
     return freed
+
+
+SUMMARY_KEYS = (
+    "batches_planned",
+    "batches_processed",
+    "batches_aborted_no_space",
+    "scenes_requested",
+    "scenes_already_acquired",
+    "scenes_downloaded",
+    "scenes_deferred",
+    "partial_rows_appended",
+    "bytes_swept",
+    "bytes_freed",
+)
+
+
+def run_batch_loop(
+    scenes: list[dict],
+    dest_dir: Path,
+    *,
+    token_provider: Callable[[], str],
+    manifest_path: Path,
+    partials_path: Path,
+    rois: dict,
+    batch_scenes: int,
+    free_space_margin_gib: int,
+    rate_limit_per_hour: int,
+) -> dict:
+    """Acquire ``scenes`` in bounded batches, deleting each once it is reduced.
+
+    The whole of ADR-36's per-batch cycle, lifted out of
+    ``notebooks/01_data_acquisition.ipynb`` so it is testable and so the
+    ordering below is asserted somewhere rather than living in a notebook cell.
+    Resume is keyed on the manifest, never on file presence: a processed
+    scene's ``.nc`` has already been deleted (ADR-15 as amended by ADR-36).
+
+    **The per-batch order is the crash-safety contract and must not change:**
+
+    1. :func:`sweep_orphaned_scenes` — reclaim what a crashed batch left behind
+       (ADR-39). First, because it is often what makes step 2 pass.
+    2. :func:`require_free_space` — refuse a batch that would not fit.
+    3. :func:`bulk_download` — fetch, re-authenticating in place (ADR-27).
+    4. :func:`select_downloaded` — the subset that actually landed.
+    5. :func:`src.raster.build_scene_partials` →
+       :func:`src.raster.append_partials` — reduce to additive partials.
+    6. :func:`record_acquired` — mark those scenes acquired.
+    7. :func:`delete_batch_files` — only now reclaim the disk.
+
+    Steps 5 → 6 → 7 carry the guarantee: a crash before 5 costs one batch of
+    re-download, a crash between 5 and 6 re-processes the batch without
+    double-counting it (the partials append is idempotent on ``scene_name``),
+    and a crash between 6 and 7 leaves files the next batch's sweep reclaims.
+
+    Every threshold arrives as an argument — this function opens no YAML
+    (ADR-14) — and nothing here holds credentials: the caller closes over
+    :func:`src.auth.get_cdse_token` (ADR-27).
+
+    Progress is logged rather than printed. Over a ~46-hour unattended run the
+    log is the only observability there is.
+
+    Args:
+        scenes: Every candidate scene, typically the deduplicated union of
+            :func:`query_scenes` across ROIs. Ones already in the manifest are
+            filtered out here by :func:`unacquired`.
+        dest_dir: Working directory for ``.nc`` files, normally ``data/raw/``.
+        token_provider: Callable returning a fresh CDSE bearer token. Called
+            once to start the run and again by :func:`bulk_download` whenever
+            the token expires mid-batch.
+        manifest_path: ``data/processed/acquired_scenes.parquet``.
+        partials_path: ``data/processed/no2_partials.parquet``.
+        rois: Mapping of ``roi_id`` to :class:`src.config.ROI`, as
+            :func:`src.raster.build_scene_partials` takes it.
+        batch_scenes: ``acquisition_batch_scenes`` from config.
+        free_space_margin_gib: ``acquisition_free_space_margin_gib`` from
+            config, in GiB. Converted to bytes here.
+        rate_limit_per_hour: ``cdse_rate_limit_per_hour`` from config.
+
+    Returns:
+        A summary with the keys in :data:`SUMMARY_KEYS`:
+
+        * ``batches_planned`` — batches the run set out to do.
+        * ``batches_processed`` — batches that completed all seven steps.
+        * ``batches_aborted_no_space`` — batches the free-space guard refused.
+          **Always 0 in any summary this function returns**, because
+          :func:`require_free_space` raises ``OSError`` and that exception
+          propagates out of here unchanged, exactly as it did from the notebook
+          cell this replaces: a batch that will not fit ends the run rather
+          than being skipped. The key is present so the summary's shape is
+          fixed, and so it has somewhere to go if that policy is ever revisited.
+        * ``scenes_requested`` — ``len(scenes)``.
+        * ``scenes_already_acquired`` — of those, how many the manifest already
+          held, and so were never downloaded again.
+        * ``scenes_downloaded`` — scene files present after
+          :func:`bulk_download`, summed over batches. Includes any that were
+          already on disk within a batch.
+        * ``scenes_deferred`` — requested but not downloaded, summed over
+          batches. These stay out of the manifest, so a later run retries them.
+        * ``partial_rows_appended`` — partial rows handed to
+          :func:`src.raster.append_partials`, summed over batches. Before
+          de-duplication, so a re-processed batch counts its rows again.
+        * ``bytes_swept`` — reclaimed by step 1, summed. Non-zero only after a
+          crash.
+        * ``bytes_freed`` — reclaimed by step 7, summed.
+
+    Raises:
+        OSError: If a batch plus the margin would not fit on the volume. Ends
+            the run; see ``batches_aborted_no_space`` above.
+        TokenExpiredError: If re-authentication keeps producing rejected
+            tokens — a credential problem, not an expiry (ADR-27).
+        ValueError: If ``batch_scenes`` or ``rate_limit_per_hour`` is not a
+            positive integer, or ``free_space_margin_gib`` is negative.
+    """
+    # Validated eagerly, before anything else: require_free_space and
+    # bulk_download only run inside the per-batch loop, which never executes
+    # on a fully-resumed or empty scene list. Without this, a negative margin
+    # or rate limit would pass silently whenever nothing is pending — quietly
+    # contradicting the ValueError this function documents.
+    if isinstance(free_space_margin_gib, bool) or not isinstance(
+        free_space_margin_gib, int
+    ):
+        raise ValueError(
+            f"free_space_margin_gib must be an integer, got "
+            f"{free_space_margin_gib!r}"
+        )
+    if free_space_margin_gib < 0:
+        raise ValueError(
+            f"free_space_margin_gib must not be negative, got "
+            f"{free_space_margin_gib!r}"
+        )
+    if isinstance(rate_limit_per_hour, bool) or not isinstance(
+        rate_limit_per_hour, int
+    ):
+        raise ValueError(
+            f"rate_limit_per_hour must be an integer, got {rate_limit_per_hour!r}"
+        )
+    if rate_limit_per_hour <= 0:
+        raise ValueError(
+            f"rate_limit_per_hour must be positive, got {rate_limit_per_hour!r}"
+        )
+
+    margin_bytes = free_space_margin_gib * _GIB
+
+    # Resume from the manifest, not from file presence: a processed scene's
+    # .nc is already gone (ADR-36).
+    manifest = load_manifest(manifest_path)
+    pending = unacquired(scenes, manifest)
+    batches = plan_batches(pending, batch_scenes)
+
+    LOGGER.info("%d scenes already acquired", len(manifest))
+    LOGGER.info(
+        "%d remaining -> %d batches of up to %d",
+        len(pending),
+        len(batches),
+        batch_scenes,
+    )
+
+    summary = {key: 0 for key in SUMMARY_KEYS}
+    summary["batches_planned"] = len(batches)
+    summary["scenes_requested"] = len(scenes)
+    summary["scenes_already_acquired"] = len(scenes) - len(pending)
+
+    # Reclaim anything a crashed batch left behind, UNCONDITIONALLY, before
+    # checking whether any batch is even pending. A crash between recording
+    # the manifest and deleting the FINAL batch's files leaves pending == []
+    # on resume, so the per-batch sweep below would never run again for
+    # those files — orphaning up to one batch (~117 GiB) permanently. This
+    # sweep runs regardless of len(batches), which is what closes that gap.
+    summary["bytes_swept"] += sweep_orphaned_scenes(
+        dest_dir, load_manifest(manifest_path)
+    )
+
+    # One token to start with; bulk_download refreshes it from token_provider
+    # when it expires mid-batch (ADR-27). Not fetched at all when nothing is
+    # pending, so a fully-resumed run authenticates nothing.
+    token = token_provider() if batches else ""
+
+    for index, batch in enumerate(batches, start=1):
+        # 1. Reclaim anything the PREVIOUS batch in this same run left behind
+        #    (ADR-39). Normally 0 — the pre-loop sweep above already caught a
+        #    crash from an earlier invocation; this one covers a crash within
+        #    the current run between one batch's delete and the next batch's
+        #    start, which nothing else in this function would catch.
+        reclaimed = sweep_orphaned_scenes(dest_dir, load_manifest(manifest_path))
+        summary["bytes_swept"] += reclaimed
+
+        # 2. Refuse to start a batch that would not fit. The OSError is
+        #    deliberately not caught: it ends the run.
+        free = require_free_space(batch, dest_dir, margin_bytes=margin_bytes)
+        LOGGER.info(
+            "[batch %d/%d] %d scenes, %.1f GiB needed, %.1f GiB free%s",
+            index,
+            len(batches),
+            len(batch),
+            batch_bytes(batch) / _GIB,
+            free / _GIB,
+            f", {reclaimed / _GIB:.1f} GiB swept" if reclaimed else "",
+        )
+
+        # 3. Download (token_provider re-authenticates in place, ADR-27).
+        saved = bulk_download(
+            batch,
+            dest_dir,
+            token,
+            rate_limit_per_hour=rate_limit_per_hour,
+            token_provider=token_provider,
+        )
+
+        # 4. What actually landed — see select_downloaded for why recording the
+        #    whole batch would lose an observation for good. It resolves paths
+        #    on the real filesystem (Path.resolve() follows symlinks), so it
+        #    is not pure in the strict sense, but nothing between here and
+        #    step 5 mutates .nc filesystem state, so its position relative to
+        #    step 5 is unobservable in this loop; it sits here to match the
+        #    order the contract is written in.
+        acquired = select_downloaded(batch, saved, dest_dir)
+
+        # 5. Reduce to additive partials and append them, before anything is
+        #    lost. Everything after this point is recoverable; nothing before
+        #    it is.
+        partials = build_scene_partials(saved, rois)
+        append_partials(partials, partials_path)
+
+        # 6. Record the manifest, still before deleting.
+        record_acquired(acquired, manifest_path)
+        deferred = len(batch) - len(acquired)
+        if deferred:
+            LOGGER.warning(
+                "[batch %d/%d] %d scene(s) failed to download and stay "
+                "unacquired for a later run to retry",
+                index,
+                len(batches),
+                deferred,
+            )
+
+        # 7. Only now reclaim the disk.
+        freed = delete_batch_files(batch, dest_dir)
+
+        summary["batches_processed"] += 1
+        summary["scenes_downloaded"] += len(saved)
+        summary["scenes_deferred"] += deferred
+        summary["partial_rows_appended"] += len(partials)
+        summary["bytes_freed"] += freed
+        LOGGER.info(
+            "[batch %d/%d] downloaded %d/%d, %d partial rows appended, "
+            "%.1f GiB freed, %d scenes processed this session, %.1f GiB free",
+            index,
+            len(batches),
+            len(saved),
+            len(batch),
+            len(partials),
+            freed / _GIB,
+            summary["scenes_downloaded"],
+            require_free_space([], dest_dir, margin_bytes=0) / _GIB,
+        )
+
+    LOGGER.info(
+        "All batches done. Manifest now holds %d scenes.",
+        len(load_manifest(manifest_path)),
+    )
+    return summary
 
 
 def _to_scene(entry: dict) -> dict:

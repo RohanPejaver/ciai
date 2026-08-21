@@ -155,6 +155,64 @@ def bulk_download(
 
     Returns the paths that were saved successfully — a length below
     len(scenes) means some scenes failed and a re-run should be made."""
+
+SUMMARY_KEYS = (
+    "batches_planned", "batches_processed", "batches_aborted_no_space",
+    "scenes_requested", "scenes_already_acquired", "scenes_downloaded",
+    "scenes_deferred", "partial_rows_appended", "bytes_swept", "bytes_freed",
+)
+"""The keys of run_batch_loop's summary, in report order."""
+
+def run_batch_loop(
+    scenes: list[dict],
+    dest_dir: Path,
+    *,
+    token_provider: Callable[[], str],
+    manifest_path: Path,
+    partials_path: Path,
+    rois: dict,
+    batch_scenes: int,
+    free_space_margin_gib: int,
+    rate_limit_per_hour: int,
+) -> dict:
+    """Acquire scenes in bounded batches, deleting each once reduced.
+
+    The whole of ADR-36's per-batch cycle. Lives here, not in
+    01_data_acquisition.ipynb, so the ordering below is asserted by tests
+    rather than living in a notebook cell. Calls unacquired() to work out
+    what is still owed and plan_batches() to split it, so resume is keyed
+    on the manifest and never on file presence.
+
+    THE PER-BATCH ORDER IS THE CRASH-SAFETY CONTRACT AND MUST NOT CHANGE:
+      1. sweep_orphaned_scenes   (ADR-39; first, it is often what makes 2 pass)
+      2. require_free_space
+      3. bulk_download
+      4. select_downloaded
+      5. build_scene_partials -> append_partials
+      6. record_acquired
+      7. delete_batch_files
+    5 -> 6 -> 7 carry the guarantee: a crash before 5 costs one batch of
+    re-download, a crash between 5 and 6 re-processes the batch without
+    double-counting it (the append is idempotent on scene_name), and a
+    crash between 6 and 7 leaves files the next batch's sweep reclaims.
+    tests/test_acquisition.py asserts this order and each crash state.
+
+    Every threshold arrives as an argument — no YAML is read here (ADR-14)
+    — and no credentials are held: the caller closes over
+    auth.get_cdse_token (ADR-27). token_provider is called once to start
+    the run, and again by bulk_download on each expiry. Progress is logged,
+    not printed: over a ~46-hour unattended run the log is the only
+    observability there is.
+
+    Returns a summary keyed by SUMMARY_KEYS. batches_aborted_no_space is
+    always 0 in any summary that is returned: require_free_space raises
+    OSError and that propagates out unchanged, so a batch that will not fit
+    ends the run rather than being skipped. The key fixes the summary's
+    shape and gives that policy somewhere to go if it is revisited.
+
+    Raises OSError if a batch plus the margin would not fit,
+    TokenExpiredError if re-authentication keeps producing rejected tokens,
+    ValueError on a non-positive batch_scenes or rate_limit_per_hour."""
 ```
 
 ## `src/io_utils.py`
@@ -176,7 +234,10 @@ def write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
 > Batched-acquisition helpers added by ADR-36 live in `src/acquisition.py`:
 > `load_manifest`, `record_acquired`, `unacquired`, `plan_batches`,
 > `batch_bytes`, `require_free_space`, `sweep_orphaned_scenes`,
-> `delete_batch_files`. The `scene`
+> `delete_batch_files`, and the `run_batch_loop` orchestrator that sequences
+> them — it is the one place `acquisition.py` imports from `raster.py`
+> (`build_scene_partials`, `append_partials`; not a cycle, since `raster.py`
+> imports only `config.py` and `io_utils.py`). The `scene`
 > contract gains `content_length` (an additional field, not a member of
 > `_SCENE_KEYS`, so `download_scene` does not require it).
 

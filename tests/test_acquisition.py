@@ -14,10 +14,11 @@ import logging
 from pathlib import Path
 from typing import Any, Iterator
 
+import pandas as pd
 import pytest
 import requests
 
-from src import acquisition
+from src import acquisition, raster
 from src.acquisition import (
     TokenExpiredError,
     bulk_download,
@@ -1176,3 +1177,596 @@ def test_the_sweep_log_names_the_file_it_actually_deleted(
     swept = [m for m in caplog.messages if m.startswith("Swept orphaned scene")]
     assert len(swept) == 1
     assert "S5P_X.nc" in swept[0]
+
+
+# --- run_batch_loop: sequencing, crash state, and idempotency ----------------
+#
+# The unit tests above cover each step in isolation. Nothing above covers the
+# ORDER the steps are called in, which is the whole of ADR-36's crash-safety
+# contract: partials -> manifest -> delete. A loop that called them in any
+# other order would pass every test above and still lose observations.
+
+# The reducer stub reads only the keys, so one ROI dict serves for both.
+_LOOP_ROIS = {"BTH": ROI, "PRD": ROI}
+
+# Small enough that a real require_free_space call against tmp_path's volume
+# always passes, and large enough that swept/freed byte counts are non-zero.
+_SCENE_BYTES = 4096
+
+# The sequence one batch must produce, in order. "free_space_report" is the
+# trailing zero-margin reading the progress log ends with; it can never raise.
+_BATCH_SEQUENCE = (
+    "sweep",
+    "free_space",
+    "download",
+    "select",
+    "partials",
+    "append",
+    "manifest",
+    "delete",
+    "free_space_report",
+)
+
+# Every step a crash is injected at. The trailing report is excluded: it runs
+# after the batch is already durable, so there is no state left to corrupt.
+_CRASHABLE_STEPS = _BATCH_SEQUENCE[:-1]
+
+
+class _InjectedCrash(Exception):
+    """A crash planted at one step of the loop.
+
+    Deliberately not a ``RuntimeError``: ``bulk_download`` swallows those
+    per-scene, and a crash test that gets swallowed asserts nothing.
+    """
+
+
+def _partial_date(index: int) -> "pd.Timestamp":
+    """The UTC date the stub reducer attributes scene ``index`` to.
+
+    ``(index + 1) // 2`` puts scenes 1 and 2 on the same date, so with batches
+    of two that date **straddles the batch boundary** — the one thing batching
+    threatens, and the case a double-counted resume would corrupt.
+    """
+    return pd.Timestamp("2019-01-01") + pd.Timedelta(days=(index + 1) // 2)
+
+
+class _LoopHarness:
+    """Recording stubs around every step of :func:`run_batch_loop`.
+
+    ``ops`` accumulates one entry per step in the order the loop calls them,
+    which is the thing under test. Only the two steps that cannot run in a test
+    are faked — ``bulk_download`` (network) and ``build_scene_partials``
+    (real NetCDF). Every step that writes to disk runs for real, so the
+    on-disk state the crash tests assert on is the genuine article rather than
+    a stub's idea of it.
+
+    ``crash_before`` raises at the *start* of the named step, before it does
+    its work. ``"download"`` is the exception: it writes the batch's first
+    scene and then raises, which is what a transfer interrupted mid-batch
+    actually leaves behind.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.ops: list[str] = []
+        self._swept_this_run = False
+        self.fetched: list[str] = []
+        self.tokens: list[str] = []
+        self.absent: set[str] = set()
+        self.crash_before: str | None = None
+        self.dest = tmp_path / "raw"
+        self.manifest_path = tmp_path / "acquired_scenes.parquet"
+        self.partials_path = tmp_path / "no2_partials.parquet"
+        self.daily_path = tmp_path / "no2_daily.parquet"
+        self._index_by_name: dict[str, int] = {}
+        self._install(monkeypatch)
+
+    # -- setup ---------------------------------------------------------------
+
+    def make_scenes(self, count: int) -> list[dict]:
+        """Build ``count`` scenes and remember which index each name carries."""
+        scenes = [_batch_scene(i, size=_SCENE_BYTES) for i in range(count)]
+        self._index_by_name = {scene["name"]: i for i, scene in enumerate(scenes)}
+        return scenes
+
+    def run(
+        self, scenes: list[dict], *, batch_scenes: int = 2, margin_gib: int = 0
+    ) -> dict:
+        self._swept_this_run = False
+        return acquisition.run_batch_loop(
+            scenes,
+            self.dest,
+            token_provider=self._token,
+            manifest_path=self.manifest_path,
+            partials_path=self.partials_path,
+            rois=_LOOP_ROIS,
+            batch_scenes=batch_scenes,
+            free_space_margin_gib=margin_gib,
+            rate_limit_per_hour=RATE_LIMIT,
+        )
+
+    # -- reading the state back ----------------------------------------------
+
+    def batch_ops(self) -> list[list[str]]:
+        """``ops`` split into one list per batch, on the batch-start sweep.
+
+        The leading ``"presweep"`` (the unconditional pre-loop reclaim) is
+        dropped: it precedes every batch and is not part of any one batch's
+        shape.
+        """
+        batches: list[list[str]] = []
+        for op in self.ops:
+            if op == "presweep":
+                continue
+            if op == "sweep" or not batches:
+                batches.append([])
+            batches[-1].append(op)
+        return batches
+
+    def manifest_ids(self) -> set[str]:
+        manifest = acquisition.load_manifest(self.manifest_path)
+        return set() if manifest.empty else set(manifest["scene_id"].astype(str))
+
+    def partials(self) -> "pd.DataFrame":
+        if not self.partials_path.exists():
+            return pd.DataFrame(columns=list(raster.PARTIALS_COLUMNS))
+        return pd.read_parquet(self.partials_path)
+
+    def files(self) -> list[str]:
+        if not self.dest.is_dir():
+            return []
+        return sorted(path.name for path in self.dest.glob("*.nc"))
+
+    def collapsed(self) -> "pd.DataFrame":
+        return raster.collapse_partials(
+            self.partials(), max_gap_interpolation_days=3, dest=self.daily_path
+        )
+
+    # -- the stubs -----------------------------------------------------------
+
+    def _enter(self, name: str) -> None:
+        self.ops.append(name)
+        if self.crash_before == name:
+            raise _InjectedCrash(f"injected crash at {name}")
+
+    def _token(self) -> str:
+        self.tokens.append(f"token-{len(self.tokens) + 1}")
+        return self.tokens[-1]
+
+    def _install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Wrap each step, keeping the real implementation where one can run."""
+        real_sweep = acquisition.sweep_orphaned_scenes
+        real_free = acquisition.require_free_space
+        real_select = acquisition.select_downloaded
+        real_append = acquisition.append_partials
+        real_record = acquisition.record_acquired
+        real_delete = acquisition.delete_batch_files
+
+        def sweep(dest_dir: Path, manifest: "pd.DataFrame") -> int:
+            # The pre-loop sweep is unconditional and runs exactly once per
+            # run_batch_loop() CALL, before any batch: it is what reclaims a
+            # final batch's files after a crash between the manifest write
+            # and the delete, when no batch is left pending to trigger the
+            # in-loop sweep. Labelled apart (by a per-call flag, not by
+            # "ops is empty" — ops accumulates across repeated loop.run()
+            # calls in a test) so the per-batch sequence assertions describe
+            # one batch's shape.
+            is_presweep = not self._swept_this_run
+            self._swept_this_run = True
+            self._enter("presweep" if is_presweep else "sweep")
+            return real_sweep(dest_dir, manifest)
+
+        def free_space(scenes: list[dict], dest_dir: Path, *, margin_bytes: int) -> int:
+            # The zero-margin trailing call is a reading for the log, not a
+            # guard; naming it apart keeps it out of the sequence assertions.
+            self._enter("free_space" if scenes else "free_space_report")
+            return real_free(scenes, dest_dir, margin_bytes=margin_bytes)
+
+        def bulk(
+            batch: list[dict],
+            dest_dir: Path,
+            token: str,
+            *,
+            rate_limit_per_hour: int,
+            token_provider: Any = None,
+        ) -> list[Path]:
+            self.ops.append("download")
+            saved: list[Path] = []
+            for scene in batch:
+                if self.crash_before == "download" and saved:
+                    raise _InjectedCrash("injected crash during download")
+                if scene["id"] in self.absent:
+                    continue
+                path = scene_path(scene, dest_dir)
+                # Mirrors the real function's idempotency: an already-present
+                # file is returned without being re-fetched.
+                if not path.exists():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"\0" * _SCENE_BYTES)
+                    self.fetched.append(scene["name"])
+                saved.append(path)
+            return saved
+
+        def select(batch: list[dict], saved: list[Path], dest_dir: Path) -> list[dict]:
+            self._enter("select")
+            return real_select(batch, saved, dest_dir)
+
+        def partials(nc_paths: list[Path], rois: dict) -> "pd.DataFrame":
+            self._enter("partials")
+            rows = [
+                {
+                    "scene_name": path.name,
+                    "date": _partial_date(self._index_by_name[path.name]),
+                    "roi_id": roi_id,
+                    "no2_weighted_sum": float(self._index_by_name[path.name] + 1),
+                    "no2_pixel_count": self._index_by_name[path.name] + 1,
+                    "qa_pass_count": self._index_by_name[path.name] + 1,
+                    "qa_total_count": 2 * (self._index_by_name[path.name] + 1),
+                }
+                for path in nc_paths
+                for roi_id in rois
+            ]
+            return pd.DataFrame(rows, columns=list(raster.PARTIALS_COLUMNS))
+
+        def append(partials_df: "pd.DataFrame", path: Path | None = None) -> Path:
+            self._enter("append")
+            return real_append(partials_df, path)
+
+        def record(scenes: list[dict], path: Path | None = None) -> Path:
+            self._enter("manifest")
+            return real_record(scenes, path)
+
+        def delete(scenes: list[dict], dest_dir: Path) -> int:
+            self._enter("delete")
+            return real_delete(scenes, dest_dir)
+
+        monkeypatch.setattr(acquisition, "sweep_orphaned_scenes", sweep)
+        monkeypatch.setattr(acquisition, "require_free_space", free_space)
+        monkeypatch.setattr(acquisition, "bulk_download", bulk)
+        monkeypatch.setattr(acquisition, "select_downloaded", select)
+        monkeypatch.setattr(acquisition, "build_scene_partials", partials)
+        monkeypatch.setattr(acquisition, "append_partials", append)
+        monkeypatch.setattr(acquisition, "record_acquired", record)
+        monkeypatch.setattr(acquisition, "delete_batch_files", delete)
+
+
+@pytest.fixture
+def loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _LoopHarness:
+    return _LoopHarness(tmp_path, monkeypatch)
+
+
+def _expected_pixel_counts(count: int) -> dict[tuple["pd.Timestamp", str], int]:
+    """Pixel counts per ``(date, roi_id)`` for a clean run over ``count`` scenes.
+
+    Derived from the stub reducer's arithmetic, independently of anything the
+    loop wrote — so a doubled contribution shows up as a mismatch rather than
+    being compared against an equally doubled expectation.
+    """
+    totals: dict[tuple["pd.Timestamp", str], int] = {}
+    for index in range(count):
+        for roi_id in _LOOP_ROIS:
+            key = (_partial_date(index), roi_id)
+            totals[key] = totals.get(key, 0) + index + 1
+    return totals
+
+
+def _actual_pixel_counts(loop: _LoopHarness) -> dict[tuple["pd.Timestamp", str], int]:
+    daily = loop.collapsed()
+    observed = daily[~daily["gap"]]
+    return {
+        (row.date, row.roi_id): int(row.no2_pixel_count)
+        for row in observed.itertuples()
+    }
+
+
+# -- call order ---------------------------------------------------------------
+
+
+def test_deletion_follows_the_manifest_write_in_every_batch(
+    loop: _LoopHarness,
+) -> None:
+    """The half of ADR-36 that cannot be recovered from if it is wrong.
+
+    Deleting before the manifest is written and then crashing loses the record
+    that the scenes were ever fetched, with the files already gone.
+    """
+    loop.run(loop.make_scenes(4))
+
+    batches = loop.batch_ops()
+    assert len(batches) == 2
+    for ops in batches:
+        assert ops.index("delete") > ops.index("manifest")
+
+
+def test_the_manifest_write_follows_the_partials_append(loop: _LoopHarness) -> None:
+    # Recording a scene acquired before its partials are on disk means a crash
+    # between the two loses the observation: resume skips a scene that was
+    # never reduced.
+    loop.run(loop.make_scenes(4))
+
+    for ops in loop.batch_ops():
+        assert ops.index("manifest") > ops.index("append")
+
+
+def test_the_sweep_precedes_the_free_space_check(loop: _LoopHarness) -> None:
+    # ADR-39: the sweep is often what makes the free-space check pass, so a
+    # check that ran first would refuse batches that in fact fit.
+    loop.run(loop.make_scenes(4))
+
+    for ops in loop.batch_ops():
+        assert ops.index("sweep") < ops.index("free_space")
+
+
+def test_two_batches_repeat_the_full_sequence_without_interleaving(
+    loop: _LoopHarness,
+) -> None:
+    loop.run(loop.make_scenes(4))
+
+    # One unconditional presweep before the loop, then each batch's full
+    # sequence with no interleaving between them.
+    assert loop.ops == ["presweep", *_BATCH_SEQUENCE, *_BATCH_SEQUENCE]
+
+
+def test_the_sequence_is_the_documented_one(loop: _LoopHarness) -> None:
+    # Pinning the whole order in one place, so a reordering fails here with a
+    # readable diff rather than only in the pairwise tests above.
+    loop.run(loop.make_scenes(2))
+
+    assert loop.ops == ["presweep", *_BATCH_SEQUENCE]
+
+
+# -- crash state --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("step", _CRASHABLE_STEPS)
+def test_resume_never_skips_a_scene_that_was_never_reduced(
+    loop: _LoopHarness, step: str
+) -> None:
+    """Crash at every step in turn; the resumed run must still be complete.
+
+    The invariant that matters is not "the crash was handled" but "no scene
+    was silently dropped and none was counted twice" — asserted against
+    arithmetic derived independently of what the loop wrote.
+    """
+    scenes = loop.make_scenes(4)
+    loop.crash_before = step
+
+    with pytest.raises(_InjectedCrash):
+        loop.run(scenes)
+
+    loop.crash_before = None
+    loop.run(scenes)
+
+    assert loop.manifest_ids() == {scene["id"] for scene in scenes}
+    partials = loop.partials()
+    assert not partials.duplicated(subset=["scene_name", "date", "roi_id"]).any()
+    assert _actual_pixel_counts(loop) == _expected_pixel_counts(4)
+    assert loop.files() == [], "every processed scene's file must be reclaimed"
+
+
+def test_a_crash_during_download_leaves_nothing_recorded_and_deletes_nothing(
+    loop: _LoopHarness,
+) -> None:
+    scenes = loop.make_scenes(4)
+    loop.crash_before = "download"
+
+    with pytest.raises(_InjectedCrash):
+        loop.run(scenes)
+
+    assert not loop.partials_path.exists(), "no partials before a batch completes"
+    assert not loop.manifest_path.exists(), "no manifest before the partials"
+    assert "delete" not in loop.ops, "nothing may be deleted before it is recorded"
+    # The bytes that did land stay on disk: they are not in the manifest, so
+    # they are work still owed, not an orphan.
+    assert loop.files() == [scenes[0]["name"]]
+
+
+def test_a_crash_between_the_partials_and_the_manifest_does_not_double_count(
+    loop: _LoopHarness,
+) -> None:
+    """The worst moment to crash: the partials are durable, the record is not.
+
+    Resume re-processes exactly those scenes, so the append must recognise its
+    own earlier contribution. Scene 1 and scene 2 share a date across the batch
+    boundary, which is where a doubled count would show.
+    """
+    scenes = loop.make_scenes(4)
+    loop.crash_before = "manifest"
+
+    with pytest.raises(_InjectedCrash):
+        loop.run(scenes)
+
+    assert len(loop.partials()) == 2 * len(_LOOP_ROIS), "batch 1's partials landed"
+    assert loop.manifest_ids() == set(), "nothing was recorded as acquired"
+
+    loop.crash_before = None
+    loop.run(scenes)
+
+    assert _actual_pixel_counts(loop) == _expected_pixel_counts(4)
+    assert len(loop.partials()) == 4 * len(_LOOP_ROIS)
+
+
+def test_a_crash_between_the_manifest_and_the_deletion_is_swept_on_resume(
+    loop: _LoopHarness,
+) -> None:
+    scenes = loop.make_scenes(4)
+    loop.crash_before = "delete"
+
+    with pytest.raises(_InjectedCrash):
+        loop.run(scenes)
+
+    recorded = {scene["id"] for scene in scenes[:2]}
+    assert loop.manifest_ids() == recorded
+    assert loop.files() == sorted(scene["name"] for scene in scenes[:2])
+    fetched_before = list(loop.fetched)
+
+    loop.crash_before = None
+    summary = loop.run(scenes)
+
+    assert loop.fetched == fetched_before + [
+        scene["name"] for scene in scenes[2:]
+    ], "a recorded scene must never be downloaded again"
+
+
+def test_a_crash_after_the_FINAL_batchs_manifest_write_is_still_swept(
+    loop: _LoopHarness,
+) -> None:
+    """The regression test for the gap the multi-agent verifier found.
+
+    The prior test crashes on batch 1 of 2, so batch 2's in-loop sweep still
+    reclaims batch 1's orphaned files — it passes whether or not a pre-loop
+    sweep exists, and so does not actually prove one is needed.
+
+    Here the run is exactly ONE batch. A crash between its manifest write and
+    its delete means every scene is already recorded, so on resume
+    ``unacquired()`` returns nothing, ``plan_batches`` returns no batches, and
+    the loop body — where the in-loop sweep lives — never executes. Only an
+    UNCONDITIONAL sweep before the loop can ever reclaim these files. Fails
+    against the code before that pre-loop sweep was added: the crashed
+    scene's ``.nc`` files were left on disk forever, with no later run ever
+    touching them again.
+    """
+    scenes = loop.make_scenes(2)
+    loop.crash_before = "delete"
+
+    with pytest.raises(_InjectedCrash):
+        loop.run(scenes, batch_scenes=2)  # exactly one batch
+
+    assert loop.manifest_ids() == {scene["id"] for scene in scenes}
+    orphaned = sorted(scene["name"] for scene in scenes)
+    assert loop.files() == orphaned, "the crash leaves both files behind"
+
+    loop.crash_before = None
+    summary = loop.run(scenes, batch_scenes=2)
+
+    assert (
+        summary["batches_planned"] == 0
+    ), "nothing is pending — the bug's precondition"
+    assert loop.files() == [], "the orphaned files must be gone after resume"
+    assert summary["bytes_swept"] > 0, "the resume run must report reclaiming them"
+    assert summary["scenes_already_acquired"] == 2
+    assert summary["bytes_swept"] == 2 * _SCENE_BYTES
+    assert loop.files() == []
+
+
+# -- the free-space guard -----------------------------------------------------
+
+
+def test_a_batch_that_will_not_fit_aborts_before_downloading(
+    loop: _LoopHarness,
+) -> None:
+    """The guard exists to stop a 46-hour run filling the volume mid-transfer.
+
+    Checking after the download would be no guard at all — the bytes it is
+    protecting against are already on disk by then.
+    """
+    scenes = loop.make_scenes(4)
+
+    with pytest.raises(OSError):
+        loop.run(scenes, margin_gib=1_000_000)
+
+    # presweep (unconditional, before the loop), then the in-loop sweep and
+    # the guard that aborts before any bytes move.
+    assert loop.ops == ["presweep", "sweep", "free_space"]
+    assert loop.fetched == []
+    assert loop.files() == []
+    assert not loop.partials_path.exists()
+    assert not loop.manifest_path.exists()
+
+
+def test_a_requested_scene_that_never_arrives_is_neither_manifested_nor_counted(
+    loop: _LoopHarness,
+) -> None:
+    # bulk_download survives a per-scene failure, so a scene can be requested
+    # and simply not arrive. Manifesting it would make it permanently
+    # invisible: unacquired keys on the manifest, never on file presence.
+    scenes = loop.make_scenes(4)
+    loop.absent = {scenes[1]["id"]}
+
+    summary = loop.run(scenes)
+
+    assert scenes[1]["id"] not in loop.manifest_ids()
+    assert summary["scenes_downloaded"] == 3
+    assert summary["scenes_deferred"] == 1
+    assert scenes[1]["name"] not in set(loop.partials()["scene_name"])
+
+    # Still pending, so a later run picks it up rather than losing it.
+    loop.absent = set()
+    resumed = loop.run(scenes)
+    assert resumed["scenes_already_acquired"] == 3
+    assert loop.manifest_ids() == {scene["id"] for scene in scenes}
+
+
+def test_a_negative_margin_raises_even_when_nothing_is_pending(
+    loop: _LoopHarness,
+) -> None:
+    # require_free_space only runs inside the per-batch loop, which never
+    # executes on an empty scene list — so without eager validation this
+    # silently accepted a negative margin instead of raising as documented.
+    with pytest.raises(ValueError, match="free_space_margin_gib"):
+        loop.run([], margin_gib=-1)
+
+
+@pytest.mark.parametrize("rate", [0, -1])
+def test_a_non_positive_rate_limit_raises_even_when_nothing_is_pending(
+    loop: _LoopHarness, rate: int
+) -> None:
+    with pytest.raises(ValueError, match="rate_limit_per_hour"):
+        acquisition.run_batch_loop(
+            [],
+            loop.dest,
+            token_provider=loop._token,
+            manifest_path=loop.manifest_path,
+            partials_path=loop.partials_path,
+            rois=_LOOP_ROIS,
+            batch_scenes=2,
+            free_space_margin_gib=0,
+            rate_limit_per_hour=rate,
+        )
+
+
+# -- idempotency --------------------------------------------------------------
+
+
+def test_a_second_run_over_the_same_scenes_downloads_nothing(
+    loop: _LoopHarness,
+) -> None:
+    scenes = loop.make_scenes(4)
+    first = loop.run(scenes)
+    before = loop.collapsed()
+    fetched_after_first = list(loop.fetched)
+    ops_after_first = list(loop.ops)
+
+    second = loop.run(scenes)
+
+    assert first["scenes_downloaded"] == 4
+    assert second["batches_planned"] == 0
+    assert second["scenes_downloaded"] == 0
+    assert second["scenes_already_acquired"] == 4
+    assert loop.fetched == fetched_after_first
+    # The loop body itself must not run again (nothing pending) — but the
+    # unconditional presweep still fires exactly once, which is the fix for
+    # the case where the prior run crashed after its last batch's manifest
+    # write and left files only a presweep would ever reach.
+    assert loop.ops == ops_after_first + [
+        "presweep"
+    ], "a no-op run must not enter the loop body, but must still presweep"
+    assert loop.tokens == ["token-1"], "nothing pending, so nothing to authenticate"
+    pd.testing.assert_frame_equal(loop.collapsed(), before)
+
+
+def test_the_summary_accounts_for_every_key_on_a_clean_run(
+    loop: _LoopHarness,
+) -> None:
+    # The prior tests only ever assert on a handful of SUMMARY_KEYS. This
+    # pins the rest: batches_processed, scenes_requested, partial_rows and
+    # bytes_freed — the disk-reclaim accounting the whole batching design
+    # turns on.
+    scenes = loop.make_scenes(4)  # batch_scenes default 2 -> 2 batches
+
+    summary = loop.run(scenes)
+
+    assert summary["batches_processed"] == 2
+    assert summary["scenes_requested"] == 4
+    assert summary["partial_rows_appended"] == 4 * len(_LOOP_ROIS)
+    assert summary["bytes_freed"] == 4 * _SCENE_BYTES
+    assert summary["bytes_swept"] == 0, "nothing crashed, so nothing to reclaim"

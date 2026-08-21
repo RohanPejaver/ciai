@@ -45,6 +45,8 @@ auth
 
 Phase completion criteria for each of these live in [implementation_roadmap.md](implementation_roadmap.md); function-level detail for each module lives in [module_specifications.md](module_specifications.md).
 
+Notebooks call `src/`; they do not orchestrate it. `01_data_acquisition.ipynb` is the case that used to blur this: its batch loop is now `acquisition.run_batch_loop`, and the notebook supplies config, paths, and a `token_provider` closure. `acquisition.run_batch_loop` is also the single place `acquisition.py` imports from `raster.py` (`build_scene_partials`, `append_partials`) — the batch cycle spans both modules by construction, and there is no cycle because `raster.py` imports neither.
+
 ## Module Call Order
 
 The `src/` file listing order in [repository_structure.md](repository_structure.md) is conventional, **not** call order. In particular: `correction.py` consumes `signal.py`'s anomaly output, not raw NO₂ — the actual Phase 2 data dependency is `signal.compute_anomaly` → `correction.apply_wind_correction` → `signal.build_ciai_score`, despite `signal.py` being listed before `correction.py` in the repo tree.
