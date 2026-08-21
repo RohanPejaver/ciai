@@ -62,6 +62,7 @@ from src.acquisition import (  # noqa: E402
     query_scenes,
     record_acquired,
     require_free_space,
+    select_downloaded,
     sweep_orphaned_scenes,
     unacquired,
 )
@@ -428,17 +429,19 @@ def prove_crash_resume(
             # 0. Reclaim what an earlier crash left behind (ADR-39), at the top
             #    of every batch — where the production loop puts it.
             sweep_orphaned_scenes(scene_dir, load_manifest(manifest_path))
-            processed = [s for s in batch if s["name"] in by_name]
+            # The real select_downloaded(), not a stand-in: this replay's
+            # "download" step is the pre-existing hard-linked files in
+            # scene_dir, so the production function can run against them
+            # exactly as it would against a fresh bulk_download() result —
+            # no network needed, and no divergence from the shipped code for
+            # the one step this rehearsal is able to exercise for real.
+            saved_paths = [by_name[s["name"]] for s in batch if s["name"] in by_name]
+            processed = select_downloaded(batch, saved_paths, scene_dir)
             paths = [by_name[s["name"]] for s in processed]
             append_partials(build_scene_partials(paths, rois), partials_path)
             if crash_after_batch is not None and index == crash_after_batch:
                 # Partials are on disk; the manifest has NOT recorded them.
                 raise RuntimeError("simulated crash")
-            # Only the scenes whose file was actually downloaded and handed to
-            # the reducer — the stand-in here for select_downloaded() in the
-            # production loop. Recording a scene that was never downloaded
-            # would hide it from unacquired() forever, turning a cheap
-            # re-download into a permanently missing observation.
             record_acquired(processed, manifest_path)
 
     # --- the clean reference run ---
