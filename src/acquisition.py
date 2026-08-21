@@ -729,6 +729,67 @@ def require_free_space(scenes: list[dict], dest_dir: Path, *, margin_bytes: int)
     return free
 
 
+def sweep_orphaned_scenes(dest_dir: Path, manifest: pd.DataFrame) -> int:
+    """Delete ``.nc`` files whose scenes the manifest already records (ADR-39).
+
+    Runs at the **start** of each batch, before the free-space check — the
+    sweep is often what makes that check pass. ADR-36's per-batch deletion only
+    ever covers the batch it just processed, so a batch that crashes after
+    downloading leaves its files behind and a resumed run downloads into the
+    same directory without clearing them. At ~117 GiB per batch those orphans
+    accumulate into exactly the headroom ADR-36 exists to enforce.
+
+    **The predicate is manifest membership, and nothing else.** A scene in the
+    manifest has been downloaded, reduced to partials, and recorded, so its
+    bytes are provably redundant — nothing downstream reads the ``.nc`` again.
+    A scene absent from the manifest is either the batch about to be processed
+    or work still owed, and is left untouched. Membership is checked by the
+    manifest's ``name`` column, which is the on-disk filename and is one-to-one
+    with ``scene_id`` within the manifest.
+
+    Sweeping everything outside the current batch was rejected: it would delete
+    scenes downloaded but not yet reduced, converting a recoverable
+    re-download into a silent lost observation (ADR-39).
+
+    Args:
+        dest_dir: The working directory holding downloaded scenes. An absent
+            directory is a no-op — there is none before the first batch.
+        manifest: Output of :func:`load_manifest`. An empty manifest sweeps
+            nothing, which is the correct behaviour on a first run.
+
+    Returns:
+        Bytes reclaimed. Zero when there is nothing to sweep, which is the
+        normal steady state; the count is non-zero only after a crash.
+    """
+    if manifest.empty or not dest_dir.is_dir():
+        return 0
+
+    freed = 0
+    removed: list[str] = []
+    for name in manifest["name"].astype(str):
+        target = dest_dir / name
+        if not target.exists():
+            continue
+        size = target.stat().st_size
+        target.unlink()
+        freed += size
+        removed.append(name)
+        # Named individually and at INFO: over a 46-hour unattended run this
+        # log is the only record that the sweep ran, and a sweep whose
+        # deletions cannot be audited afterwards is one nobody should trust.
+        LOGGER.info("Swept orphaned scene %s (%.1f MB)", name, size / 1e6)
+
+    if removed:
+        LOGGER.info(
+            "Orphan sweep reclaimed %.1f GiB across %d already-processed "
+            "scene file(s) in %s",
+            freed / 1024**3,
+            len(removed),
+            dest_dir,
+        )
+    return freed
+
+
 def delete_batch_files(scenes: list[dict], dest_dir: Path) -> int:
     """Delete a processed batch's ``.nc`` files and report the bytes freed.
 

@@ -1,6 +1,6 @@
 # Architecture Decisions
 
-> **Purpose:** Every settled design decision (ADR-01 through ADR-38, except ADR-35 which is **proposed and not yet ratified**), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
+> **Purpose:** Every settled design decision (ADR-01 through ADR-39, except ADR-35 which is **proposed and not yet ratified**), with full rationale, alternatives considered, and why they were rejected. The single source of truth for "why is it built this way."
 > **Audience:** Anyone questioning a design choice; AI agents needing rationale before proposing a change.
 > **Read when:** Before re-opening any design decision; whenever another document says "see ADR-N."
 > **Depends on:** [project_overview.md](project_overview.md)
@@ -45,6 +45,7 @@
 - [ADR-36: Acquisition runs in bounded batches; raw scenes are transient and the manifest owns idempotency](#adr-36-acquisition-runs-in-bounded-batches-raw-scenes-are-transient-and-the-manifest-owns-idempotency)
 - [ADR-37: The coverage attribution key is `low_coverage_dates_all_unobserved`, not `..._all_interpolated`](#adr-37-the-coverage-attribution-key-is-low_coverage_dates_all_unobserved-not-_all_interpolated)
 - [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
+- [ADR-39: Orphaned scenes are swept at batch start, on manifest membership alone](#adr-39-orphaned-scenes-are-swept-at-batch-start-on-manifest-membership-alone)
 
 ---
 
@@ -648,6 +649,9 @@ each batch starts.
 **The per-batch ordering is the crash-safety contract, and it is not
 negotiable:**
 
+0. **Sweep orphaned scenes** — delete any `.nc` already recorded in the
+   manifest (ADR-39). Runs *before* the free-space check, because reclaiming
+   a crashed batch's files is often what makes that check pass.
 1. Check free disk ≥ this batch's size + margin, sized from the catalogue's
    **exact** `ContentLength` sum rather than a mean — the guard is only as good
    as the number it compares against.
@@ -756,10 +760,66 @@ window neither loses nor double-counts an observation, and the free-space
 accounting and guard behave as specified. **21/21 checks pass.** It found the
 double-count defect corrected above, which is exactly what it was for.
 
-One open finding, reported rather than fixed: **files orphaned by a crash are
-never swept.** `delete_batch_files` only ever covers the batch it just
-processed, so a batch that crashes after downloading leaves its `.nc` files
-behind, and a resumed run downloads into the same directory without clearing
-them. Over ~23 batches an accumulating orphan set would eat the headroom this
-ADR exists to preserve. Whether to sweep on resume, and on what rule, is the
-user's decision.
+The rehearsal also surfaced one gap that this ADR did not cover: **files
+orphaned by a crash were never swept**, because `delete_batch_files` only ever
+covers the batch it just processed. That is now step 0 of the loop above and is
+settled by **ADR-39**.
+
+**ADR-39: Orphaned scenes are swept at batch start, on manifest membership alone**
+`delete_batch_files` deletes only the batch it has just processed. A batch that
+crashes *after* downloading therefore leaves its `.nc` files behind, and the
+resumed run downloads into the same directory without clearing them. The live
+rehearsal demonstrated it: after a simulated crash, five scene files persisted
+with nothing in the loop that would ever remove them.
+
+At scale this is not untidiness, it is the design defeating itself. A batch is
+~117 GiB. ADR-36's working-set ceiling assumes the directory is empty at the
+start of each cycle, and the free-space guard compares against a volume that
+orphans are quietly consuming. A handful of crashed batches across a 23-batch
+run reclaims nothing and eventually blocks the guard on space that is being held
+by files nobody will ever read again.
+
+**The decision: at the start of each batch, delete any `.nc` in the working
+directory whose scene the manifest already records.** That is the entire rule.
+It runs before the free-space check, because the sweep is frequently what makes
+that check pass.
+
+**Why it is safe.** ADR-11 and ADR-15 already guarantee downloads are atomic — a
+partial download occupies a temp path and is promoted with `os.replace`, so it
+never sits at the canonical path. Any `.nc` at a canonical path is therefore a
+*complete* file. The obvious objection to any sweep — "we might discard a
+partial download that a re-run could have resumed" — **cannot arise**, because
+partial downloads are not there to be discarded.
+
+**Why manifest membership is the right predicate.** A scene in the manifest has
+been downloaded, reduced to partials, and recorded; nothing downstream ever
+reads its `.nc` again, so its bytes are provably redundant. A scene *absent*
+from the manifest is either the batch about to be processed or work still owed,
+and is left alone. The predicate sweeps exactly the accumulating class and
+nothing else.
+
+**Rejected alternative: sweep everything outside the current batch.** This is
+the tempting simplification and it is wrong. It would delete scenes that were
+downloaded but not yet reduced — precisely the class ADR-36's crash ordering
+was built to preserve — turning a recoverable re-download into a silent lost
+observation.
+
+That asymmetry is worth naming, because **this is the second time it has decided
+a design question in this project**. It is the same reasoning that put
+`record_acquired` *after* `append_partials` in commit `8bb4cf2`: given a choice
+between a failure mode that costs redundant work and one that costs data, take
+the redundant work every time, even when the safe option is the more awkward
+code. A re-download costs 36 seconds. A lost observation is a hole in the series
+that no later run will notice or repair.
+
+**No config key.** This is a rule, not a threshold — there is no value here a
+project could reasonably tune, so the magic-number policy does not apply.
+
+**Every deletion is logged individually at INFO**, with a summary line of bytes
+reclaimed. Over a 46-hour unattended run that log is the only record the sweep
+ran at all, and a sweep whose deletions cannot be audited afterwards is one
+nobody should trust with a filesystem.
+
+The behaviour that carries the risk — a file *not* in the manifest surviving —
+is pinned by `test_a_file_not_in_the_manifest_survives_the_sweep`, written
+before the implementation and deliberately kept first in its section.

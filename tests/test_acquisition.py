@@ -904,3 +904,135 @@ def test_deleting_a_batch_reports_the_bytes_it_reclaimed(tmp_path: Path) -> None
 def test_deleting_an_already_absent_file_is_not_an_error(tmp_path: Path) -> None:
     # A resumed run may have deleted the batch already.
     assert acquisition.delete_batch_files([_batch_scene(0)], tmp_path) == 0
+
+
+# --- ADR-39: the orphan sweep ------------------------------------------------
+
+
+def _write_nc(dest_dir: Path, scene: dict, *, size: int = 2048) -> Path:
+    """Materialise a scene's .nc file with a known size."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    path = dest_dir / scene["name"]
+    path.write_bytes(b"\0" * size)
+    return path
+
+
+def test_a_file_not_in_the_manifest_survives_the_sweep(tmp_path: Path) -> None:
+    """The test holding the whole risk down — write it first, keep it first.
+
+    The sweep runs unattended for ~46 hours and deletes as it goes. An
+    over-eager sweep removes a scene that was downloaded but not yet reduced,
+    which is a silent lost observation rather than a recoverable re-download —
+    the same asymmetry that put ``record_acquired`` after ``append_partials``
+    in ADR-36.
+    """
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    processed, in_flight = _batch_scene(0), _batch_scene(1)
+    _write_nc(dest, processed)
+    survivor = _write_nc(dest, in_flight)
+    acquisition.record_acquired([processed], manifest_path)
+
+    acquisition.sweep_orphaned_scenes(dest, acquisition.load_manifest(manifest_path))
+
+    assert survivor.exists(), "a scene not yet reduced must never be swept"
+    assert not (dest / processed["name"]).exists()
+
+
+def test_the_current_batch_survives_a_sweep_mid_processing(tmp_path: Path) -> None:
+    # The sweep runs at batch start, so the batch about to be processed is on
+    # disk and is not in the manifest. It must be left entirely alone.
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    done = [_batch_scene(i) for i in range(3)]
+    current = [_batch_scene(i) for i in (3, 4)]
+    for scene in [*done, *current]:
+        _write_nc(dest, scene)
+    acquisition.record_acquired(done, manifest_path)
+
+    acquisition.sweep_orphaned_scenes(dest, acquisition.load_manifest(manifest_path))
+
+    assert sorted(p.name for p in dest.glob("*.nc")) == sorted(
+        s["name"] for s in current
+    )
+
+
+def test_a_file_in_the_manifest_is_removed(tmp_path: Path) -> None:
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    scenes = [_batch_scene(i) for i in range(3)]
+    for scene in scenes:
+        _write_nc(dest, scene)
+    acquisition.record_acquired(scenes, manifest_path)
+
+    freed = acquisition.sweep_orphaned_scenes(
+        dest, acquisition.load_manifest(manifest_path)
+    )
+
+    assert list(dest.glob("*.nc")) == []
+    assert freed == 3 * 2048
+
+
+def test_reported_bytes_match_the_files_actually_removed(tmp_path: Path) -> None:
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    swept, kept = _batch_scene(0), _batch_scene(1)
+    _write_nc(dest, swept, size=5000)
+    _write_nc(dest, kept, size=9000)
+    acquisition.record_acquired([swept], manifest_path)
+
+    freed = acquisition.sweep_orphaned_scenes(
+        dest, acquisition.load_manifest(manifest_path)
+    )
+
+    # The survivor's bytes must not be counted, only the file actually deleted.
+    assert freed == 5000
+
+
+def test_an_empty_manifest_sweeps_nothing(tmp_path: Path) -> None:
+    dest = tmp_path / "raw"
+    scenes = [_batch_scene(i) for i in range(2)]
+    for scene in scenes:
+        _write_nc(dest, scene)
+
+    freed = acquisition.sweep_orphaned_scenes(
+        dest, acquisition.load_manifest(tmp_path / "absent.parquet")
+    )
+
+    assert freed == 0
+    assert len(list(dest.glob("*.nc"))) == 2
+
+
+def test_a_manifest_entry_whose_file_is_gone_is_a_no_op(tmp_path: Path) -> None:
+    # The normal steady state: delete_batch_files already removed it.
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    dest.mkdir(parents=True)
+    acquisition.record_acquired([_batch_scene(0)], manifest_path)
+
+    freed = acquisition.sweep_orphaned_scenes(
+        dest, acquisition.load_manifest(manifest_path)
+    )
+
+    assert freed == 0
+
+
+def test_an_absent_directory_is_a_no_op(tmp_path: Path) -> None:
+    # Before the first batch there is no working directory yet.
+    manifest_path = tmp_path / "manifest.parquet"
+    acquisition.record_acquired([_batch_scene(0)], manifest_path)
+    freed = acquisition.sweep_orphaned_scenes(
+        tmp_path / "never_created", acquisition.load_manifest(manifest_path)
+    )
+    assert freed == 0
+
+
+def test_the_sweep_is_idempotent(tmp_path: Path) -> None:
+    # Bytes are freed once; a second sweep finds nothing left to do.
+    dest, manifest_path = tmp_path / "raw", tmp_path / "manifest.parquet"
+    scenes = [_batch_scene(i) for i in range(2)]
+    for scene in scenes:
+        _write_nc(dest, scene)
+    acquisition.record_acquired(scenes, manifest_path)
+    manifest = acquisition.load_manifest(manifest_path)
+
+    first = acquisition.sweep_orphaned_scenes(dest, manifest)
+    second = acquisition.sweep_orphaned_scenes(dest, manifest)
+
+    assert first == 2 * 2048
+    assert second == 0

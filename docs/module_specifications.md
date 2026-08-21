@@ -175,7 +175,8 @@ def write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
 
 > Batched-acquisition helpers added by ADR-36 live in `src/acquisition.py`:
 > `load_manifest`, `record_acquired`, `unacquired`, `plan_batches`,
-> `batch_bytes`, `require_free_space`, `delete_batch_files`. The `scene`
+> `batch_bytes`, `require_free_space`, `sweep_orphaned_scenes`,
+> `delete_batch_files`. The `scene`
 > contract gains `content_length` (an additional field, not a member of
 > `_SCENE_KEYS`, so `download_scene` does not require it).
 
