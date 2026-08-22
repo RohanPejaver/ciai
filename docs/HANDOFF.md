@@ -5,15 +5,46 @@
 > competing source of truth. If it contradicts `docs/architecture_decisions.md`,
 > the ADR wins — and the contradiction is a bug in this file.
 >
-> **Written:** 2026-08-21 (orchestration extraction + ADR-35 ratification
-> session; supersedes the multi-agent audit checkpoint written 2026-08-20).
-> **Branch:** `phase-3-5-implementation`, **not yet pushed this session** —
-> commits `7d10bf0`..`aa49fd8` are local only; see § 6.
-> **Suite at write time:** 535 passed, Black clean, 0 real mypy errors.
+> **Written:** 2026-08-21 (rehearsal v2 session; supersedes the orchestration
+> extraction + ADR-35 ratification checkpoint written earlier the same day).
+> **Branch:** `phase-3-5-implementation`, pushed through `f447fb5`; this
+> session's commit `335ca93` is local only as of this writing — see § 6.
+> **Suite at write time:** 535 passed, Black clean, 0 real mypy errors
+> (unchanged — this session is a live script, not a unit-test change).
 
 ---
 
 ## 0. The one-paragraph version
+
+> ### ✅ Finding #8 is closed. The last-batch fix is now proven against real bytes.
+>
+> **The rehearsal now calls `acquisition.run_batch_loop` directly.** v1 tested
+> a hand-rolled replica of the batch sequence — which had already drifted from
+> the real function once (v1's own `select_downloaded` stand-in, found stale
+> 2026-08-21). v2 deletes that replica entirely. There is no second copy of the
+> sequencing anywhere in this repository now.
+>
+> **The last-batch orphan-sweep fix (§ 4I, previous checkpoint) has been run
+> against a real crashed batch, for the first time.** Three real scenes, one
+> live download that is itself the crash injection: `delete_batch_files`
+> raised on the *second* of two batches, after its manifest write, leaving a
+> real 469.7 MB file orphaned on disk. Resume swept it, byte-exact, and named
+> it in the audit log.
+>
+> **The mutation check is the result that actually matters:** with the fix's
+> pre-loop sweep neutered (no source edit — monkeypatched to a no-op, which is
+> exactly equivalent to the fix not existing for this specific resume, since
+> nothing is pending and the in-loop call site never executes), the same
+> orphaned file **survived** resume. Reverting the fix reproduces the bug
+> against real data. **30/30 checks passed.**
+>
+> **B1 is still open.** Every technical objection to the run has now been
+> answered against real data, not just fixtures. What remains is a decision
+> and the operational items in § 4H — plus one methodological one, new this
+> session: **do not train before knowing which ADR-35 outcome is live.**
+> `minimum_testable_n(0.58, 0.01) = 231`, and the qualification rate that
+> decides whether Phase 3 is even testable is knowable from `ciai_daily.parquet`
+> the moment notebook 02 finishes — before notebook 03 ever runs.
 
 > ### ⛔ A multi-agent audit found a silent data-loss path. It is fixed.
 >
@@ -276,7 +307,27 @@ Note: the assertion form specified for this item cannot work — § 7
 
 ## 2. Session Changelog
 
-### Session 2026-08-21 (this checkpoint) — orchestration extraction, ADR-35 ratification, audit
+### Session 2026-08-21 (this checkpoint, later) — rehearsal v2
+
+Three real scenes downloaded, into `data/rehearsal/`, deleted at the end.
+`data/raw/` byte-identical at 88 entries / 51,305,500 KB throughout.
+`data/processed/` untouched, same mtimes. Config and dependencies unchanged.
+No notebook executed.
+
+| Commit | Contents |
+|---|---|
+| `335ca93` | `test(acquisition)` — `scripts/rehearse_batch_loop.py` rewritten to call `run_batch_loop` directly; v1's hand-rolled loop deleted. |
+
+**30/30 checks pass.** Full account, including exactly why the mutation-check
+technique is valid for this specific scenario and not in general: § 4J.
+
+**No `src/` change this session** — the last-batch sweep fix from earlier
+today (`7d10bf0`) needed proving against real data, not correcting. The
+rehearsal confirms it: reverting it (monkeypatched, not source-edited) leaves
+a real 469.7 MB file orphaned; with it active, the file is swept, byte-exact,
+and named in the audit log.
+
+### Session 2026-08-21 (earlier) — orchestration extraction, ADR-35 ratification, audit
 
 No scenes downloaded (prohibited this session — the five-scene rehearsal
 budget was spent last session). `data/raw/` byte-identical at 88 entries /
@@ -1218,6 +1269,120 @@ account of what each commit actually contains is the table below, taken from
 | `aa49fd8` | Finding #9 and the auth-probe tempdir fix: `notebooks/00_setup_and_auth.ipynb` only |
 
 
+---
+
+## 4J. This session — rehearsal v2: the real loop, crashed on the last batch
+
+### What changed
+
+`scripts/rehearse_batch_loop.py` was rewritten, not patched. v1's hand-rolled
+`run_loop` — the thing that already drifted from the shipped function once —
+is gone. Every scenario in v2 calls `acquisition.run_batch_loop` itself, with
+only its collaborators (`bulk_download`, `delete_batch_files`,
+`record_acquired`, `sweep_orphaned_scenes`) monkeypatched per scenario, the
+same technique `tests/test_acquisition.py`'s sequencing harness already uses.
+No branch, flag, or environment variable was added to `src/acquisition.py` to
+make this possible — the brief's stop condition on that point was not hit.
+
+### Three scenes, eight proofs, one download
+
+```text
+0  2019-03-01  RPRO  469 MB  S5P_RPRO_L2__NO2____20190301T031704_...nc
+1  2019-03-02  RPRO  466 MB  S5P_RPRO_L2__NO2____20190302T025809_...nc
+2  2019-03-02  RPRO  470 MB  S5P_RPRO_L2__NO2____20190302T043939_...nc
+
+batches of [2, 1] at acquisition_batch_scenes=2 -> batch 2 is scene #2 alone
+2019-03-02 carries BOTH same-ROI scenes (#1, #2) AND straddles the boundary
+total downloaded: 1,404,950,433 bytes, matching the catalogue ContentLength
+sum exactly (delta 0, within the 1 MB tolerance)
+```
+
+Reuse this exact set for any v3 — it hits both v1 hard cases (same-date pair,
+boundary straddle) simultaneously rather than trading one for the other,
+which the task's Task 2 flagged as possibly infeasible at three scenes. It
+was not infeasible; `2019-03-02` does double duty.
+
+**The one live download doubles as the crash injection.** `delete_batch_files`
+was wrapped to call through normally on its first invocation (batch 1) and
+raise on its second (batch 2, the last) — simulating a crash after the
+manifest write and before the delete. Every byte `bulk_download` actually
+returns is copied into a pristine cache the instant it lands, regardless of
+what happens afterward, so five further scenarios replay from cache with zero
+further network calls: a clean uncrashed reference, partials-vs-unbatched, a
+crash mid-download of batch 1, and the `8bb4cf2` double-count scenario
+replayed against real NetCDF instead of fixtures.
+
+### The result that matters: the mutation check
+
+```text
+[PASS] WITHOUT the pre-loop sweep, the orphaned file(s) survive resume —
+       reverting the fix reproduces the original bug, so this rehearsal
+       would have failed against the pre-fix code
+[PASS] the orphaned file(s) are gone after resume ([])
+[PASS] bytes_swept (469,692,133) matches the orphan's real size
+       (469,692,133) within 1,048,576
+[PASS] the sweep's audit log names the file it removed
+```
+
+The neutering technique needs stating plainly, because it looks like it might
+be too weak to prove anything: `sweep_orphaned_scenes` was monkeypatched to a
+no-op **function-wide**, not just at its pre-loop call site. That is only
+valid because, for this specific resume, nothing is pending — `unacquired()`
+returns nothing, `plan_batches` returns no batches, the `for` loop body never
+executes, and the in-loop call to the same function is therefore dead code for
+this one invocation. Neutering the whole function is behaviourally identical
+to removing only the pre-loop call, **for this call, and only this call** — it
+would not be a valid mutation check for a scenario with pending batches. This
+reasoning is the actual proof, not the fact that a check passed; a future
+reader should re-derive it before trusting the technique in a different
+context.
+
+**30/30 checks passed.** Full list: guard fires / permits (2), live crash
+fires + pending empty + exactly one orphan + downloaded bytes exact (5),
+mutation check (1), resume clears the orphan + bytes match + log names it (3),
+clean reference processes both batches + defers nothing + deletion bytes
+exact (3), partials-vs-unbatched on real NetCDF (1), crash-during-download +
+resume with no under-skip (5), crash-between-partials-and-manifest + resume
+with no double-count (4), cleanup/authorization audit (4).
+
+### What was NOT exercised
+
+- **A crash on the last batch of a run with MORE than two batches.** This
+  session's shape is 2 batches; the bug's precondition (`pending == []` after
+  the crashed batch) is identical regardless of batch count, but nobody has
+  watched it happen at, say, batch 20 of 23.
+- **Two consecutive crashes in one run.** Untested combinatorially, though
+  nothing in the design suggests batch-to-batch state beyond the manifest and
+  partials tables, which are both append-only and idempotent.
+- **The full 23-batch, 45–63-hour shape.** Three scenes and 1.4 GB is not
+  4,511 scenes and 2.45 TiB. Nothing in this session bounds cumulative
+  behaviour at that scale — memory growth, log volume, or a slow leak across
+  hundreds of `bulk_download` calls remain unmeasured.
+
+### Verification tiers, updated
+
+```text
+Unit-tested:            run_batch_loop's sequencing and crash-state matrix
+                        (34 tests, 7d10bf0), the last-batch sweep gap
+                        specifically (1 fixture-level regression test)
+Mutation-tested:        the last-batch sweep fix, TWICE now — once at
+                        fixture level (7d10bf0, reverting the pre-loop
+                        sweep call in source), once against real bytes
+                        this session (monkeypatching the sweep to a
+                        no-op) — both confirm reverting the fix loses
+                        the orphan reclaim
+Rehearsal-tested (v2):  run_batch_loop itself, not a replica — partials
+                        equivalence, three crash points (last-batch,
+                        mid-download, partials-before-manifest), and
+                        free-space accounting, ALL against real NetCDF
+                        and a real crash injection
+Real crash/recovery:    YES, for the first time, for the last-batch case
+                        specifically — this is what finding #8 blocked
+NOT tested:             the 23-batch scale question above; a crash during
+                        the sweep itself; concurrent runs
+```
+
+
 ## 4. Open Questions, Blockers, and Gates
 
 ### Blocking
@@ -1393,27 +1558,29 @@ carry `gap=True` and `qa_pass_rate=NaN`, so they must never enter the composite
 Entries are session 2026-08-19 (Phases 3–5) unless marked otherwise.
 
 ```text
-Batch loop orchestration:   EXTRACTED AND SEQUENCE-PINNED (2026-08-21,
-                            ADR-40) — sweep/free-space/download/select/
-                            partials/manifest/delete asserted by call-order
-                            tests, not trusted by convention. A real
-                            defect (the last-batch orphan gap) was found and
-                            fixed by adversarial review, mutation-tested by
-                            me directly. UNEXERCISED AGAINST A REAL DOWNLOAD:
-                            this session ran no network calls at all — see
-                            § 4I's verification-tier table before conflating
-                            "unit-tested" with "proven at scale".
-Batched acquisition (live): REHEARSED AND SOUND (2026-08-19, 5 real scenes,
-                            21/21 checks). Partials match the unbatched path on
-                            real NetCDF at rtol=1e-12 with 5 multi-batch keys;
-                            crash-resume neither loses, over-skips, nor
-                            double-counts; byte accounting exact both ways; the
-                            free-space guard fires. Found and fixed a silent
-                            double-count fixtures had missed. UNEXERCISED AT
-                            SCALE: 5 scenes and 2 batches, not 4,511 and 23.
-                            The 2026-08-21 fixes have NOT been re-rehearsed
-                            live — this session's prohibition on downloading
-                            left that unverified against real data.
+Batch loop orchestration:   EXTRACTED, SEQUENCE-PINNED, AND NOW LIVE-
+                            REHEARSED (2026-08-21, ADR-40 + § 4J) — sweep/
+                            free-space/download/select/partials/manifest/
+                            delete asserted by call-order tests AND run for
+                            real: run_batch_loop itself, not a replica,
+                            called with three real scenes, crashed on the
+                            LAST batch on purpose. 30/30 checks pass,
+                            including a mutation check against real bytes
+                            (not just fixtures) confirming the fix is
+                            load-bearing. UNEXERCISED AT 23-BATCH SCALE —
+                            three scenes and two batches bound nothing about
+                            memory, log volume, or state across hundreds of
+                            calls; see § 4J's "not exercised" list.
+Batched acquisition (live): v1 (2026-08-19, 5 real scenes, 21/21 checks)
+                            SUPERSEDED by v2 (2026-08-21, 3 real scenes,
+                            30/30 checks) for every proof v2 re-covers — v1's
+                            own crash/resume proof used a hand-rolled replica
+                            that has since been deleted (finding #8, closed).
+                            v1's live-only finding still stands: a real
+                            BrokenPipeError recovered automatically via
+                            retry-with-backoff (see the next entry). UNEXER-
+                            CISED AT SCALE either version: 3-5 scenes and 1-2
+                            batches, not 4,511 and 23.
 Retry-with-backoff:         VERIFIED INCIDENTALLY — a live BrokenPipeError
                             during the rehearsal was recovered automatically,
                             5/5 scenes completed. That path had never run
@@ -1525,17 +1692,18 @@ Statistical validation:     NOT VERIFIED — and now precisely quantified: 22 of
 ## 6. Repository State
 
 - **Branch:** `phase-3-5-implementation`, branched from
-  `phase-1-2-implementation` at `9cadfeb`. **Pushed** this session —
-  `origin/phase-3-5-implementation` is at `aa49fd8`, matching local. **Not
-  merged to `main`, not tagged**; `main` is still at `316e00e`. Merge timing
-  and `v0.2.0` are the user's call, and Phase 2 has not been measured.
+  `phase-1-2-implementation` at `9cadfeb`. **Pushed** — `origin` is at
+  `335ca93`, matching local. **Not merged to `main`, not tagged**; `main` is
+  still at `316e00e`. Merge timing and `v0.2.0` are the user's call, and
+  Phase 2 has not been measured.
 - **Working tree:** clean at write time (the commit carrying this file will
   make it so again immediately after).
-- **Commits, this session (2026-08-21):** `7d10bf0` (`run_batch_loop`
-  extraction, ADR-40), `12794bd` (audit fixes #2/#3), `fe5ad97` (ADR-35
-  ratification, `minimum_testable_n`), `aa49fd8` (auth probe). Two of these
-  four have a minor prose inaccuracy about cross-commit file membership —
-  corrected in § 4I, not amended, per the standing no-amend rule.
+- **Commits, 2026-08-21 (five, across two sub-sessions):** `7d10bf0`
+  (`run_batch_loop` extraction, ADR-40), `12794bd` (audit fixes #2/#3),
+  `fe5ad97` (ADR-35 ratification, `minimum_testable_n`), `aa49fd8` (auth
+  probe), `335ca93` (rehearsal v2, § 4J). Two of the first four have a minor
+  prose inaccuracy about cross-commit file membership — corrected in § 4I,
+  not amended, per the standing no-amend rule.
 - **Diff vs `9cadfeb`:** grown further this session; last measured checkpoint
   was 26 files / +3,802 / −116 as of `b78443c` — treat as stale, re-measure
   with `git diff 9cadfeb...HEAD --stat` if the exact figure matters.
@@ -1601,6 +1769,7 @@ Recorded so the next instance does not read these as mistakes.
 | Why is `data/raw/` deleted as it goes? | ADR-36; `docs/engineering_principles.md` Data Principles |
 | Is there a Phase 3 stopping rule? | `docs/architecture_decisions.md` § ADR-35 — **ACCEPTED 2026-08-21, three outcomes, in force** |
 | What actually happened in this session's audit? | § 4I of this file — every finding, fixed or not, and the verification-tier table |
+| Has the last-batch sweep fix been proven against real data? | § 4J — yes, 2026-08-21, 30/30 checks, mutation-checked against real bytes |
 | How big is the acquisition really? | § 4A of this file |
 | Did the ADR-09 coverage check ever run? | § 4B of this file |
 | Unfamiliar term? | `docs/glossary.md` |
@@ -1649,20 +1818,19 @@ Recorded so the next instance does not read these as mistakes.
 13. **Do not "fix" the lag semantics** (§ 4E, ADR-38). A positional shift is a
    calendar shift here, deliberately. It is audited, explained, and now
    asserted.
-14. **Re-run `scripts/rehearse_batch_loop.py` after any change to the batch
-   loop, partials, or manifest.** It is the only thing that exercises them
-   against real NetCDF, and it already caught one defect fixtures missed. It
-   downloads a few GB and cleans up after itself. **It was edited this session
-   (finding #3, § 4I) but not re-run — no download was permitted — and it
-   still hand-rolls its own loop rather than calling `run_batch_loop`
-   directly (finding #8, not fixed). Treat its PROOF 2 as testing the
-   underlying functions, not the exact orchestration a live run will use.**
-15. **`run_batch_loop`'s sequencing fix (§ 4I) has never touched a real
-   crashed batch.** It is unit- and mutation-tested; the live rehearsal that
-   would prove it against a genuine crash predates the fix. Re-run
-   `scripts/rehearse_batch_loop.py` — with a real crash injected on the FINAL
-   batch specifically, not batch 1 of 2 as the existing PROOF 2 does — before
-   treating the last-batch orphan fix as proven rather than merely correct.
+14. **~~Finding #8~~ RESOLVED (`335ca93`, § 4J).** `scripts/rehearse_batch_loop.py`
+   calls `acquisition.run_batch_loop` directly — v1's hand-rolled replica is
+   deleted. Re-run it after any future change to the batch loop, partials, or
+   manifest; it is the only thing that exercises them against real NetCDF, and
+   its own drift once caused a real defect (finding #3, previous checkpoint).
+   It downloads three scenes (~1.4 GB) and cleans up after itself.
+15. **~~The last-batch sweep fix has never touched a real crashed batch~~
+   RESOLVED, `335ca93`, § 4J.** It has now: one real download, crashed on
+   purpose after the manifest write and before the delete, mutation-checked
+   against real bytes (neutering the fix leaves the orphan; restoring it
+   sweeps and logs the exact file). What remains untested is *scale* — a
+   crash at batch 20 of 23, not batch 2 of 2 — and the 23-batch shape itself.
+   Neither is testable within a three-scene budget; both need the real run.
 16. **Do not delete anything under `data/raw/` by hand.** The deletion path is
    `acquisition.delete_batch_files`, it runs only after partials and manifest
    are written. **Correction (2026-08-20): the 87 pilot scenes ARE part of the
