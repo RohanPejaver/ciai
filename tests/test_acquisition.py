@@ -341,10 +341,32 @@ def test_query_reports_a_rejected_token_as_token_expiry(
         query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
 
 
-def test_query_wraps_a_transport_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_query_wraps_a_transport_failure_after_exhausting_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _stub_get(monkeypatch, requests.ConnectionError("dns failure"))
     with pytest.raises(RuntimeError, match="catalogue query failed"):
         query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
+
+
+def test_query_retries_a_transient_transport_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A single mid-crawl BrokenPipeError/ChunkedEncodingError (observed live,
+    # 2026-08-22, twice, at different ROIs on a ~14k-entry catalogue crawl)
+    # must not be fatal to the whole query the way it was before this retry
+    # existed — bulk_download already tolerates exactly this transport-error
+    # shape (see test_download_retries_a_transport_error).
+    calls = _stub_get(
+        monkeypatch,
+        requests.ConnectionError("connection broken: BrokenPipeError"),
+        _QueryResponse(payload=_page([_entry("p1", OFFL_NAME)])),
+    )
+
+    scenes = query_scenes(ROI, "2019-01-01", "2019-01-31", "tok")
+
+    assert [s["id"] for s in scenes] == ["p1"]
+    assert len(calls) == 2
 
 
 def test_query_rejects_a_response_without_a_value_list(

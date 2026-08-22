@@ -82,6 +82,10 @@ _QUERY_TIMEOUT_SECONDS = 60
 _DOWNLOAD_TIMEOUT_SECONDS = (30, 300)
 _DOWNLOAD_CHUNK_BYTES = 1024 * 1024
 _MAX_DOWNLOAD_ATTEMPTS = 5
+# A full 4-ROI crawl pages through ~14k entries and takes minutes; a bare
+# transport blip (e.g. a mid-crawl BrokenPipeError) must not be fatal to the
+# whole query the way it would have been before this retry existed.
+_MAX_QUERY_ATTEMPTS = 5
 # Consecutive re-authentications tolerated before a 401 is treated as a
 # credential problem rather than an expiry. Reset by any successful download,
 # so a long run re-authenticates as often as it genuinely needs to (ADR-27).
@@ -555,15 +559,36 @@ def _fetch_catalogue_page(
     """
     if url is None:
         raise RuntimeError("Catalogue page URL is missing.")
-    try:
-        response = requests.get(
-            url,
-            params=params,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=_QUERY_TIMEOUT_SECONDS,
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"CDSE catalogue query failed: {exc}") from exc
+
+    response = None
+    last_error = ""
+    for attempt in range(1, _MAX_QUERY_ATTEMPTS + 1):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=_QUERY_TIMEOUT_SECONDS,
+            )
+            break
+        except requests.RequestException as exc:
+            last_error = str(exc)
+            if attempt == _MAX_QUERY_ATTEMPTS:
+                raise RuntimeError(
+                    f"CDSE catalogue query failed after {_MAX_QUERY_ATTEMPTS} "
+                    f"attempts: {last_error}"
+                ) from exc
+            delay = _backoff_seconds(attempt, None, _BACKOFF_BASE_SECONDS)
+            LOGGER.warning(
+                "Catalogue page request failed: %s — retrying in %.0fs "
+                "(attempt %d/%d)",
+                last_error,
+                delay,
+                attempt,
+                _MAX_QUERY_ATTEMPTS,
+            )
+            time.sleep(delay)
+    assert response is not None  # loop only exits via break or raise above
 
     if response.status_code in _UNAUTHORIZED_STATUS_CODES:
         raise TokenExpiredError(
