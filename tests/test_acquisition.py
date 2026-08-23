@@ -814,6 +814,62 @@ def test_bulk_reauth_allowance_resets_after_a_success(
     assert len(provider_calls) > acquisition._MAX_REAUTHENTICATIONS - 1
 
 
+def test_bulk_retries_a_transient_token_refresh_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # auth.get_cdse_token labels some of its own RuntimeErrors "transient,
+    # retryable" (a network blip fetching a fresh token), but nothing
+    # previously retried them -- one hiccup mid-refresh was enough to
+    # abandon the whole scene. Observed live 2026-08-22/23 during an
+    # overnight network outage: scene 50/200 of batch 2 was lost this way.
+    _stub_get(monkeypatch, _DownloadResponse(status_code=401), _DownloadResponse())
+    calls: list[int] = []
+
+    def _provider() -> str:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError(
+                "CDSE authentication request failed (transient, retryable): "
+                "Connection aborted."
+            )
+        return "fresh"
+
+    saved = bulk_download(
+        [_scene()],
+        tmp_path,
+        "stale",
+        rate_limit_per_hour=RATE_LIMIT,
+        token_provider=_provider,
+    )
+
+    assert len(saved) == 1
+    assert len(calls) == 2
+
+
+def test_bulk_gives_up_when_token_refresh_keeps_failing_transiently(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A refresh that never recovers must still bound out rather than loop
+    # forever, and the scene is reported failed, not silently swallowed.
+    _stub_get(monkeypatch, _DownloadResponse(status_code=401))
+    calls: list[int] = []
+
+    def _provider() -> str:
+        calls.append(1)
+        raise RuntimeError("CDSE authentication request failed (transient, retryable)")
+
+    saved = bulk_download(
+        [_scene()],
+        tmp_path,
+        "stale",
+        rate_limit_per_hour=RATE_LIMIT,
+        token_provider=_provider,
+    )
+
+    assert saved == []
+    assert len(calls) == acquisition._MAX_TOKEN_REFRESH_ATTEMPTS
+
+
 # --- ADR-36: manifest, batching, and the free-space guard --------------------
 
 

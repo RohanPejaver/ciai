@@ -90,6 +90,10 @@ _MAX_QUERY_ATTEMPTS = 5
 # credential problem rather than an expiry. Reset by any successful download,
 # so a long run re-authenticates as often as it genuinely needs to (ADR-27).
 _MAX_REAUTHENTICATIONS = 3
+# Separate from _MAX_REAUTHENTICATIONS: bounds retries of a single token-fetch
+# call that fails transiently (a network blip reaching CDSE's identity
+# endpoint), not retries of a token CDSE has rejected outright.
+_MAX_TOKEN_REFRESH_ATTEMPTS = 3
 _BACKOFF_BASE_SECONDS = 5.0
 _MAX_BACKOFF_SECONDS = 600.0
 
@@ -439,10 +443,46 @@ def _download_with_reauth(
                 reauthentications,
                 _MAX_REAUTHENTICATIONS,
             )
-            token = token_provider()
+            token = _refresh_token(token_provider)
             continue
         # A success means the new token works, so the allowance resets.
         return token, 0
+
+
+def _refresh_token(token_provider: Callable[[], str]) -> str:
+    """Call ``token_provider``, retrying a transient failure with backoff.
+
+    ``auth.get_cdse_token`` labels some of its own ``RuntimeError``s
+    "transient, retryable" (a network blip fetching a fresh token, as opposed
+    to CDSE rejecting the credentials outright) but nothing previously
+    retried them: one hiccup mid-refresh was enough to abandon the whole
+    scene rather than just the token fetch. Observed live 2026-08-22/23
+    during an overnight local network outage (DNS resolution failures
+    alongside broken pipes) — scene 50/200 of batch 2 was lost this way,
+    stuck exhausting all three of ``_MAX_REAUTHENTICATIONS``' allowance one
+    network blip at a time instead of retrying the failed refresh itself.
+    A genuinely bad credential fails identically on every attempt, so
+    retrying costs it nothing beyond a few extra seconds before the same
+    error surfaces.
+    """
+    last_error = ""
+    for attempt in range(1, _MAX_TOKEN_REFRESH_ATTEMPTS + 1):
+        try:
+            return token_provider()
+        except RuntimeError as exc:
+            last_error = str(exc)
+            if attempt == _MAX_TOKEN_REFRESH_ATTEMPTS:
+                raise
+            delay = _backoff_seconds(attempt, None, _BACKOFF_BASE_SECONDS)
+            LOGGER.warning(
+                "Token refresh failed: %s — retrying in %.0fs (attempt %d/%d)",
+                last_error,
+                delay,
+                attempt,
+                _MAX_TOKEN_REFRESH_ATTEMPTS,
+            )
+            time.sleep(delay)
+    raise RuntimeError(last_error)  # pragma: no cover - loop always returns or raises
 
 
 def scene_path(scene: dict, dest_dir: Path) -> Path:
