@@ -341,6 +341,65 @@ def test_query_reports_a_rejected_token_as_token_expiry(
         query_scenes(ROI, "2019-01-01", "2019-01-02", "tok")
 
 
+def test_query_reauthenticates_mid_crawl_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A full 4-ROI crawl pages through ~14k entries and can outlast a single
+    # token's ~10-minute lifetime (observed live, 2026-08-24) -- with a
+    # provider, expiry mid-crawl retries the current page instead of losing
+    # the whole query, matching bulk_download's existing contract (ADR-27).
+    next_url = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?skip=1000"
+    calls = _stub_get(
+        monkeypatch,
+        _QueryResponse(payload=_page([_entry("p1", OFFL_NAME)], next_link=next_url)),
+        _QueryResponse(status_code=401),
+        _QueryResponse(payload=_page([_entry("p2", RPRO_NAME)])),
+    )
+    tokens = iter(["fresh"])
+
+    scenes = query_scenes(
+        ROI,
+        "2019-01-01",
+        "2019-12-31",
+        "stale",
+        token_provider=lambda: next(tokens),
+    )
+
+    assert len(scenes) == 2
+    assert calls[2]["headers"]["Authorization"] == "Bearer fresh"
+
+
+def test_query_without_a_provider_still_raises_token_expiry_mid_crawl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # ADR-15's behaviour is unchanged when no provider is supplied.
+    next_url = "https://catalogue.dataspace.copernicus.eu/odata/v1/Products?skip=1000"
+    _stub_get(
+        monkeypatch,
+        _QueryResponse(payload=_page([_entry("p1", OFFL_NAME)], next_link=next_url)),
+        _QueryResponse(status_code=401),
+    )
+    with pytest.raises(TokenExpiredError):
+        query_scenes(ROI, "2019-01-01", "2019-12-31", "stale")
+
+
+def test_query_gives_up_when_reauthentication_keeps_failing_mid_crawl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A provider returning tokens CDSE keeps rejecting is a credential
+    # problem, not an expiry, and must surface rather than loop forever.
+    _stub_get(monkeypatch, _QueryResponse(status_code=401))
+    attempts = []
+
+    def _provider() -> str:
+        attempts.append(1)
+        return "still-bad"
+
+    with pytest.raises(TokenExpiredError):
+        query_scenes(ROI, "2019-01-01", "2019-01-02", "stale", token_provider=_provider)
+    assert len(attempts) == acquisition._MAX_REAUTHENTICATIONS
+
+
 def test_query_wraps_a_transport_failure_after_exhausting_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

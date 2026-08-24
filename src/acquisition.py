@@ -113,7 +113,14 @@ class TokenExpiredError(RuntimeError):
     """
 
 
-def query_scenes(roi: dict, date_start: str, date_end: str, token: str) -> list[dict]:
+def query_scenes(
+    roi: dict,
+    date_start: str,
+    date_end: str,
+    token: str,
+    *,
+    token_provider: Callable[[], str] | None = None,
+) -> list[dict]:
     """Query the CDSE OData catalogue for Sentinel-5P L2 NO2 scenes over an ROI.
 
     Products are returned in both accepted processing modes (OFFL and RPRO);
@@ -125,6 +132,13 @@ def query_scenes(roi: dict, date_start: str, date_end: str, token: str) -> list[
         date_start: Inclusive UTC start date, ``"YYYY-MM-DD"``.
         date_end: Inclusive UTC end date, ``"YYYY-MM-DD"``.
         token: CDSE bearer token from :func:`src.auth.get_cdse_token`.
+        token_provider: Optional callable returning a fresh bearer token. A
+            full 4-ROI crawl pages through ~14k entries and can run past a
+            single token's ~10-minute lifetime (observed live, 2026-08-24);
+            without a provider, expiry mid-crawl is fatal exactly as before.
+            With one, the current page is retried with a new token, up to
+            ``_MAX_REAUTHENTICATIONS`` consecutive times — the same contract
+            :func:`bulk_download` already gives the download side (ADR-27).
 
     Returns:
         Scene dicts (the ``scene`` contract in ``docs/configuration.md``),
@@ -136,6 +150,8 @@ def query_scenes(roi: dict, date_start: str, date_end: str, token: str) -> list[
             ``date_start``.
         RuntimeError: On a transport failure, a non-200 response, or a response
             whose shape does not match the documented catalogue contract.
+        TokenExpiredError: If the token is rejected and no ``token_provider``
+            was given, or re-authentication keeps producing rejected tokens.
     """
     _parse_date(date_start, "date_start")
     _parse_date(date_end, "date_end")
@@ -152,9 +168,41 @@ def query_scenes(roi: dict, date_start: str, date_end: str, token: str) -> list[
     }
     scenes: dict[str, dict] = {}
     excluded = 0
+    reauthentications = 0
 
     for _ in range(_MAX_PAGES):
-        entries, url = _fetch_catalogue_page(url=url, params=params, token=token)
+        while True:
+            try:
+                entries, next_url = _fetch_catalogue_page(
+                    url=url, params=params, token=token
+                )
+                break
+            except TokenExpiredError:
+                if token_provider is None:
+                    raise
+                if reauthentications >= _MAX_REAUTHENTICATIONS:
+                    LOGGER.error(
+                        "Token rejected %d times in a row mid-catalogue-crawl "
+                        "for ROI %s; this is a credential problem, not an "
+                        "expiry.",
+                        reauthentications,
+                        roi.get("id"),
+                    )
+                    raise
+                reauthentications += 1
+                LOGGER.warning(
+                    "Token expired mid-catalogue-crawl for ROI %s; "
+                    "re-authenticating (%d/%d) and retrying (ADR-27)",
+                    roi.get("id"),
+                    reauthentications,
+                    _MAX_REAUTHENTICATIONS,
+                )
+                token = _refresh_token(token_provider)
+        # A success means the new token works, so the allowance resets --
+        # matching bulk_download's contract (bounds consecutive failures,
+        # not the crawl total).
+        reauthentications = 0
+        url = next_url
         # @odata.nextLink is a fully-formed URL: the filter is already baked in.
         params = None
         for entry in entries:
