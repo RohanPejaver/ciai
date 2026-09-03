@@ -1,0 +1,82 @@
+name: CI
+
+# Every push and PR. The lockfile drift gate is the point of this workflow as
+# much as the tests are: the hand-populated-venv problem that ADR-22 corrects
+# was invisible for as long as it was because nothing ever checked.
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned exactly, not "3.x". ADR-22 commits the project to 3.12; a runner
+  # that silently rolled forward to 3.13 would test something the project has
+  # not agreed to support.
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  test:
+    name: Tests and formatting (Python 3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Confirm the interpreter matches ADR-22
+        run: |
+          set -euo pipefail
+          actual="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          echo "Interpreter: $(python --version)"
+          if [ "$actual" != "${PYTHON_VERSION}" ]; then
+            echo "::error::Runner is on Python ${actual}, expected ${PYTHON_VERSION} (ADR-22)."
+            exit 1
+          fi
+
+      - name: Install from the lockfile
+        # Never `pip install -e .[dev]` here: that re-resolves dependencies and
+        # would defeat the lock. The lock is the installed set; the package
+        # itself goes in without deps.
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+          python -m pip install -e . --no-deps
+
+      - name: Check the lockfile matches pyproject.toml
+        # Recompiles from pyproject and diffs. Catches a dependency added to
+        # pyproject.toml without regenerating the lock, which is exactly how
+        # declared and installed sets drifted apart before (ADR-22).
+        # Two things this depends on:
+        #  - a fresh output path, because uv treats an existing output file as
+        #    pin preferences and would otherwise compare the lock to itself;
+        #  - --no-header on both sides, because uv writes the invoking command
+        #    (including the output filename) into the header, which would
+        #    otherwise differ on every run and make the gate useless.
+        run: |
+          set -euo pipefail
+          python -m pip install uv
+          uv pip compile pyproject.toml \
+            --extra dev \
+            --python-version "${PYTHON_VERSION}" \
+            --universal \
+            --no-header \
+            --quiet \
+            --output-file /tmp/requirements.check
+          if ! diff -u requirements.lock /tmp/requirements.check; then
+            echo "::error::requirements.lock is out of sync with pyproject.toml."
+            echo "Regenerate it with:"
+            echo "  rm requirements.lock && uv pip compile pyproject.toml --extra dev --python-version ${PYTHON_VERSION} --universal --no-header --output-file requirements.lock"
+            exit 1
+          fi
+
+      - name: Black
+        run: black --check --diff src/ tests/ scripts/
+
+      - name: Tests
+        run: pytest -q

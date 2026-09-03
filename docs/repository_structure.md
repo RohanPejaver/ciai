@@ -20,9 +20,10 @@ Rule: **logic lives in `src/`, notebooks only call `src/`.**
 src/
   config.py           ← The only reader of config/*.yaml; validates into frozen dataclasses (ADR-14)
   auth.py             ← Copernicus OAuth2, GEE, CDS authentication
+  io_utils.py         ← Atomic parquet writes, shared by raster.py and signal.py (ADR-11)
   acquisition.py      ← Sentinel-5P CDSE query + download + idempotent resume
   raster.py           ← NetCDF4 parsing, ROI clipping, QA masking
-  signal.py           ← Baseline, anomaly scoring, CIAI composite construction
+  signal.py           ← Baseline, anomaly scoring, CIAI composite construction, coverage reporting
   correction.py       ← ERA5 wind correction (consumes signal.py's anomaly output — see architecture.md)
   calendar_utils.py   ← Chinese holiday calendar, Lunar New Year masking
   model.py            ← XGBoost training, SHAP values, baseline comparison (TFT is phase 3b, non-blocking)
@@ -41,10 +42,24 @@ notebooks/
   04_validation.ipynb
   05_dashboard.ipynb
 
+scripts/              ← Manual, credential-requiring tools. Never run in CI.
+  verify_live_cdse.py ← Re-checks ADR-16's live findings against the real CDSE API
+
+.github/workflows/
+  ci.yml              ← Python 3.12 pinned; installs from the lock, runs tests + Black,
+                        and fails if requirements.lock drifts from pyproject.toml (ADR-22)
+
+pyproject.toml        ← Dependency declarations — the single source of truth
+requirements.lock     ← Compiled from pyproject.toml by uv. Install from THIS, not
+                        from pyproject.toml directly (ADR-22)
+
 data/                 ← GITIGNORED. Never commit.
-  raw/                ← Downloaded .nc files (immutable after write)
+  raw/                ← Downloaded .nc files (immutable while present, and
+                        TRANSIENT — deleted per batch after reduction, ADR-36)
   processed/          ← .parquet outputs from each pipeline stage
-    no2_daily.parquet      ← Phase 1 output (per ROI-date)
+    no2_partials.parquet   ← Phase 1 batch intermediate, additive sums (ADR-36)
+    acquired_scenes.parquet ← Phase 1 manifest; owns resume/idempotency (ADR-36)
+    no2_daily.parquet      ← Phase 1 output (per ROI-date), collapsed from partials
     anomaly_daily.parquet  ← Phase 2 output, per-ROI
     ciai_daily.parquet     ← Phase 2 output, composite
   external/           ← PMI CSVs, holiday calendars
@@ -57,6 +72,7 @@ tests/                ← One test file per src/ module.
   conftest.py         ← Shared fixtures (tmp-path config files)
   test_config.py
   test_auth.py
+  test_io_utils.py
   test_acquisition.py
   test_raster.py
   test_signal.py

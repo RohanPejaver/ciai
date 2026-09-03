@@ -18,7 +18,6 @@ from src.auth import get_cdse_token, load_env
 CREDENTIALS = {
     "CDSE_USERNAME": "user",
     "CDSE_PASSWORD": "s3cret-pw",
-    "GEE_PROJECT": "proj",
     "CDS_API_KEY": "key",
 }
 
@@ -27,7 +26,7 @@ CREDENTIALS = {
 def isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Detach the process environment from any real .env file."""
     monkeypatch.setattr(auth, "load_dotenv", lambda *a, **k: False)
-    for key in auth.REQUIRED_ENV_VARS:
+    for key in (*auth.REQUIRED_ENV_VARS, *auth.OPTIONAL_ENV_VARS):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -53,6 +52,29 @@ def _stub_post(monkeypatch: pytest.MonkeyPatch, response: _StubResponse) -> None
 def test_load_env_returns_all_values(monkeypatch: pytest.MonkeyPatch) -> None:
     for key, value in CREDENTIALS.items():
         monkeypatch.setenv(key, value)
+    assert load_env() == CREDENTIALS
+
+
+def test_load_env_succeeds_without_the_optional_gee_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Nothing calls Earth Engine, so setup must not block on it (ADR-17).
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("GEE_PROJECT", raising=False)
+
+    assert "GEE_PROJECT" not in load_env()
+    assert "GEE_PROJECT" not in auth.REQUIRED_ENV_VARS
+    assert "GEE_PROJECT" in auth.OPTIONAL_ENV_VARS
+
+
+def test_load_env_omits_optional_vars_even_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, value in CREDENTIALS.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GEE_PROJECT", "some-project")
+
     assert load_env() == CREDENTIALS
 
 

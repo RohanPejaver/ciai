@@ -7,6 +7,11 @@
 # Read only by src/config.py (ADR-14). Adding a key here requires adding the
 # matching field to ModelParams; an unknown key is a hard load error.
 #
+# Every key is a scalar, a list of positive integers, or a quoted date, with
+# one exception: xgboost_params is a nested mapping of numbers, forwarded
+# verbatim to xgboost.XGBRegressor (ADR-31). Adding a hyperparameter is a YAML
+# edit alone, because no CIAI logic reads its members individually.
+#
 # Two values are deliberately NOT here, per the magic-number exemption in
 # docs/coding_standards.md: TROPOMI_OFFL_QA_THRESHOLD (0.75, ESA's published
 # standard, in raster.py) and RANDOM_BASELINE_ACCURACY (0.5, mathematically
@@ -20,12 +25,26 @@ lny_window_days: 8                   # ADR-05
 golden_week_window_days: 4           # ADR-05
 may_day_window_days: 3               # ADR-05
 min_wind_correction_pass_fraction: 0.75   # implementation_roadmap.md Phase 2 gate
+min_wind_correction_observations: 30  # ADR-24 — min paired points before an ROI's OLS fit is trusted
 test_start_date: "2023-01-01"        # ADR-12 context
 lag_days: [7, 14, 28]                # model.py build_features
 rolling_mean_days: [7, 28]           # model.py build_features
+rolling_min_periods_fraction: 0.5    # ADR-38 — min observations per rolling window
+forecast_horizon_days: [7, 14]       # ADR-31 — the t+7 and t+14 models
+xgboost_params:                      # ADR-31 — passed verbatim to XGBRegressor
+  n_estimators: 300
+  max_depth: 4
+  learning_rate: 0.05
+  subsample: 0.8
+  colsample_bytree: 0.8
+  min_child_weight: 5
+  random_state: 42
 min_directional_accuracy: 0.58       # ADR-12
 binomial_significance_threshold: 0.01  # ADR-12
 pmi_max_lag_months: 3                # validation.py
 pmi_significance_threshold: 0.05     # ADR-13
 pmi_preferred_significance: 0.01     # ADR-13
 cdse_rate_limit_per_hour: 100        # acquisition.py backoff pacing — external fact, may change
+acquisition_batch_scenes: 200        # ADR-36 — scenes per download/process/delete cycle
+acquisition_free_space_margin_gib: 100  # ADR-36 — headroom kept free beyond each batch
+acquisition_start_date: "2019-01-01"  # implementation_roadmap.md Phase 1 coverage floor
