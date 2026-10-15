@@ -379,9 +379,9 @@ Two defects, one root cause: nothing defined the target variable. `train_xgboost
 
 **The decision: one definition, applied consistently.**
 
-- **Target for horizon `h`:** `y_h = ciai_score.shift(-h) - ciai_score`, the realized change in the composite `h` days ahead. Float-valued, regressed by `XGBRegressor`.
+- **Target for horizon `h`:** `y_h = ciai_score.shift(-h) - ciai_score`, the realized change in the composite `h` days ahead. Float-valued, regressed by `XGBRegressor`. *(ADR-41: `h` is calendar days, looked up by date; the positional shift was a defect on the non-contiguous feature frame.)*
 - **`evaluate_directional_accuracy(y_true, y_pred)`** compares `sign(y_true) == sign(y_pred)` **directly**. Both arguments are already change series; the function differences nothing itself.
-- **`compute_persistence_baseline(y_true)`** returns `y_true.shift(1)` — the most recent realized change, whose sign is the persistence prediction, exactly as ADR-12 words it. It is now the same kind of object as a model prediction, which is what lets `compare_baselines` push all three through one metric function.
+- **`compute_persistence_baseline(y_true)`** returns `y_true.shift(1)` — the most recent realized change, whose sign is the persistence prediction, exactly as ADR-12 words it. *(Superseded by ADR-41: for `h > 1` that series is not yet realized at `t`. The baseline is now `ciai_score(t) - ciai_score(t - h)`.)* It is now the same kind of object as a model prediction, which is what lets `compare_baselines` push all three through one metric function.
 - **Rows where `y_true` is exactly `0.0` leave the denominator.** A zero change has no direction, and scoring it either way needs an arbitrary tie-break with no principled answer — the same objection ADR-12 raised against a "predict no change" baseline. A `y_pred` of exactly `0.0` is *not* excluded; it scores as a miss, because the model was asked for a direction and declined to give one.
 - **Rows lost to `shift(-h)` at the end of the series are dropped, never filled**, as is the leading row lost to the persistence shift.
 - **`n` for the binomial test is the number of rows that actually scored**, after every drop above, computed at call time by `count_scored_rows`. It is smaller than the test set, and ADR-12 is explicit that it is never assumed.
@@ -643,6 +643,7 @@ until
 > **n = 231**
 
 scored rows — computed by `model.minimum_testable_n(0.58, 0.01)`, not asserted.
+*(Correction, ADR-42: the next sentence is wrong as worded. Below 231, a model **at the bar accuracy** cannot clear the gate. A model well above the bar can, e.g. 0.71 at n = 155 gives p ≈ 9e-8.)*
 Below that, the gate is unreachable *at any model quality*, including a perfect
 one. The figure is stated here so it is readable without running code, and
 computed there so it cannot drift from the config values it derives from.
@@ -1126,4 +1127,30 @@ is below `minimum_testable_n` = 231, and adding a column does not change which
 rows are scored. The best reachable outcome is UNDERPOWERED, meaning the
 accuracy clears 0.58 and both baselines are beaten but significance is
 unreachable at this `n` (ADR-35 outcome 3). A FAIL stays a FAIL.
+
+> **Correction (2026-10-15, after the re-check run).** The "Known in advance"
+> paragraph above is wrong, and so is the sentence in ADR-35 it relied on.
+> `minimum_testable_n` is the smallest `n` at which a model scoring **exactly
+> the bar accuracy (0.58)** clears `p < 0.01`. A more accurate model clears it
+> on fewer rows. The re-check run scored **0.710 at n = 155 (p = 9.2e-8) for
+> t+7 and 0.713 at n = 129 (p = 7.0e-7) for t+14**, so both horizons are a
+> PASS under ADR-12's three conditions. Notebook 03 printed an UNDERPOWERED
+> note beside each PASS for the same reason. Its UNDERPOWERED test now also
+> requires that significance actually missed.
+>
+> **A disclosure that bears on how the PASS should be read** (computed by
+> `scripts/phase3_disclosures.py` on the exact scored rows, post hoc, and not
+> a gate):
+> the one-line rule "predict the sign of `-ciai_score(t)`", i.e. revert toward
+> the baseline, scores **0.729 (t+7) and 0.775 (t+14)**. That is at or above
+> the model, and the model agrees with that rule on 80% / 81% of rows. The
+> forecastable content at these horizons is that CIAI's deviations from its
+> seasonal baseline are transient. XGBoost does not add skill beyond that
+> rule. The gate stays as ADR-12 wrote it; this goes into MODEL_CARD.md
+> prominently rather than becoming a retroactive fourth baseline.
+>
+> Fitting the wind slopes on pre-2023 rows only, instead of the full span,
+> barely changes them (e.g. BTH −0.1345 → −0.1242) or the result (t+7 0.729,
+> t+14 0.713). The full-span wind fit's mild look-ahead is not what drives
+> the PASS.
 

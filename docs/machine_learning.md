@@ -14,11 +14,11 @@
 
 ## Phase 3 Overview
 
-`model.py` consumes **both** `ciai_daily.parquet` and `anomaly_daily.parquet` (see [data_pipeline.md](data_pipeline.md)). `build_features` constructs lags (`t-7, t-14, t-28`) and rolling means (`7d, 28d`) plus `wind_speed`, `holiday_flag`, `month_sin`, `month_cos` — all lag/window values from `config/model_params.yaml` (see [configuration.md](configuration.md)), never hardcoded (see [coding_standards.md](coding_standards.md) for the magic-number policy these values must follow). The per-ROI table is a **required second input**: the composite carries neither `wind_speed_ms` nor `holiday_flag`, so two of the six features have no other source ([architecture_decisions.md](architecture_decisions.md) ADR-29, ADR-30). Those windows are passed as explicit keyword arguments rather than read from YAML inside the function, because ADR-14 makes `config.py` the only YAML reader (ADR-30).
+`model.py` consumes **both** `ciai_daily.parquet` and `anomaly_daily.parquet` (see [data_pipeline.md](data_pipeline.md)). `build_features` constructs lags (`t-7, t-14, t-28`) and rolling means (`7d, 28d`) plus `wind_speed`, `holiday_flag`, `month_sin`, `month_cos`, and the level `ciai_score` at `t` itself (ADR-42 — observed at `t`, and the change target mean-reverts in it) — all lag/window values from `config/model_params.yaml` (see [configuration.md](configuration.md)), never hardcoded (see [coding_standards.md](coding_standards.md) for the magic-number policy these values must follow). The per-ROI table is a **required second input**: the composite carries neither `wind_speed_ms` nor `holiday_flag`, so two of the six features have no other source ([architecture_decisions.md](architecture_decisions.md) ADR-29, ADR-30). Those windows are passed as explicit keyword arguments rather than read from YAML inside the function, because ADR-14 makes `config.py` the only YAML reader (ADR-30).
 
-**The target (ADR-32).** For horizon `h`, `y_h = ciai_score.shift(-h) - ciai_score` — the realized **change** in the composite `h` days ahead. Float-valued and regressed by `XGBRegressor`, even though the metric that judges it is directional. Predicting the *level* at `t+h` and differencing the predictions was rejected: the level is autocorrelated and largely trivial to predict, so it would dominate the loss while the Definition of Done only ever looks at the change.
+**The target (ADR-32).** For horizon `h`, `y_h(t) = ciai_score(t + h days) - ciai_score(t)` — the realized **change** in the composite `h` **calendar** days ahead, looked up by date because the feature frame has low-coverage holes; if `t + h` is not a kept date the row has no target (ADR-41). Float-valued and regressed by `XGBRegressor`, even though the metric that judges it is directional. Predicting the *level* at `t+h` and differencing the predictions was rejected: the level is autocorrelated and largely trivial to predict, so it would dominate the loss while the Definition of Done only ever looks at the change.
 
-Because both the target and the model's output are change series, `evaluate_directional_accuracy` compares their signs **directly** and differences nothing itself, and `compute_persistence_baseline` returns `y_true.shift(1)` — the same kind of object as a prediction. Rows where the true change is exactly `0.0` have no direction and leave the denominator; rows lost to the horizon shift are dropped, never filled. `count_scored_rows` reports the resulting `n`, which is smaller than the test set and is what `compute_binomial_significance` must be given.
+Because both the target and the model's output are change series, `evaluate_directional_accuracy` compares their signs **directly** and differences nothing itself, and `compute_persistence_baseline` returns the last fully realized change `ciai_score(t) - ciai_score(t - h)` — the same kind of object as a prediction, and never `y_true.shift(1)`, which for `h > 1` reads `h-1` days of the future (ADR-41). Rows where the true change is exactly `0.0` have no direction and leave the denominator; rows without a realized target or baseline are dropped, never filled. `count_scored_rows` reports the resulting `n`, which is smaller than the test set and is what `compute_binomial_significance` must be given.
 
 The XGBoost hyperparameters live in `model_params.yaml` as the nested `xgboost_params` mapping and are forwarded verbatim — nothing is set, defaulted, or overridden in `src/` (ADR-31).
 
@@ -27,7 +27,7 @@ The XGBoost hyperparameters live in `model_params.yaml` as the nested `xgboost_p
 Evaluation is a three-way comparison, not a single number — see ADR-12 for the full rationale:
 1. `evaluate_directional_accuracy` — the model's own score.
 2. `RANDOM_BASELINE_ACCURACY` (0.5, named constant, not config — see [module_specifications.md](module_specifications.md)).
-3. `compute_persistence_baseline` + `evaluate_directional_accuracy` on it — the naive "predict yesterday's direction" baseline.
+3. `compute_persistence_baseline` + `evaluate_directional_accuracy` on it — the naive "the last fully realized `h`-day change repeats" baseline, `ciai_score(t) - ciai_score(t - h)` (ADR-41).
 
 `compare_baselines` returns all three; `compute_binomial_significance` tests the model's accuracy against H₀=0.5 using the actual held-out N (never a hardcoded sample size). `compute_shap` produces the SHAP explanation for `make_shap_summary` in `viz.py`.
 
@@ -47,6 +47,8 @@ XGBoost regressor. Two versions: t+7 (7-day ahead) and t+14 (14-day ahead).
 CIAI daily scores 2019-01-01 to 2022-12-31. Excludes low_coverage=True dates.
 
 ## Features
+- `ciai_score` — the composite level at t (added by ADR-42, ADR-35's
+  re-check pass)
 - `ciai_lag_7`, `ciai_lag_14`, `ciai_lag_28` — the composite 7/14/28 days ago
 - `ciai_roll_7`, `ciai_roll_28` — rolling means over 7/28 days, shifted one day
   so no window includes its own row's date
@@ -57,7 +59,7 @@ CIAI daily scores 2019-01-01 to 2022-12-31. Excludes low_coverage=True dates.
   are adjacent rather than 11 units apart
 
 ## Target
-`y_h = ciai_score.shift(-h) - ciai_score` — the realized change in the
+`y_h(t) = ciai_score(t + h days) - ciai_score(t)` — the realized change in the
 composite h days ahead, for h in `forecast_horizon_days` (ADR-32). Regressed
 as a float; judged by the sign. Primary metric: directional accuracy.
 Rows where the true change is exactly 0.0 have no direction and are excluded
