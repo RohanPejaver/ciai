@@ -47,6 +47,7 @@
 - [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
 - [ADR-39: Orphaned scenes are swept at batch start, on manifest membership alone](#adr-39-orphaned-scenes-are-swept-at-batch-start-on-manifest-membership-alone)
 - [ADR-40: The batch loop lives in `src/`, and its sequence is pinned by call-order tests](#adr-40-the-batch-loop-lives-in-src-and-its-sequence-is-pinned-by-call-order-tests)
+- [ADR-41: The horizon is calendar days, and persistence reads only the realized past](#adr-41-the-horizon-is-calendar-days-and-persistence-reads-only-the-realized-past)
 
 ---
 
@@ -1019,3 +1020,73 @@ closes over. With this ADR the loop reads end to end from one place.
 > needs mocking a live download inside `run_batch_loop` itself, which could not
 > be verified this session under the standing prohibition on downloading any
 > scene. Left as a known gap rather than shipped unverified; see the handoff.
+
+**ADR-41: The horizon is calendar days, and persistence reads only the realized past**
+
+> **STATUS: ACCEPTED 2026-10-15.** Written after Phase 3's first real run and
+> **before** the corrected run, so the definitions below were fixed without
+> sight of the numbers they produce. Implements ADR-12 and ADR-32 as they are
+> worded; it does not amend what either decided. It is a defect fix, not
+> ADR-35's re-check pass: it changes neither the feature set nor
+> `xgboost_params`.
+
+Phase 3's first run on real data (2026-10-15) printed FAIL for both horizons:
+t+7 accuracy 0.506 against persistence 0.608, t+14 0.572 against 0.635. Two
+defects sat under those numbers. Neither could show on the unit-test fixtures,
+which are contiguous and fully covered, and both showed immediately on real
+data, which is neither. This is the same pattern as D1–D4 in the handoff.
+
+**Defect 1 — the target horizon was counted in rows, not days.** `build_target`
+was `ciai_score.shift(-h) - ciai_score`, applied to `build_features`' output.
+That output drops low-coverage dates (791 of 2,799 survive), so a positional
+shift paired each date with whatever kept row sat `h` positions later. Measured
+on the real frame, the "t+7" target spanned a **median of 17 calendar days**
+(min 7, max 115) and was exactly 7 days on only 6.6% of rows. The "t+14" target
+had a median of 38 days and was exactly 14 days on 0.9% of rows. ADR-38 asserted
+contiguity inside `build_features` precisely so lags would be calendar shifts,
+but the target is built *after* the filtering that breaks contiguity.
+
+**Defect 2 — the persistence baseline read the future.** `compute_persistence_baseline`
+returned `y_true.shift(1)`. For an `h`-day change target, the previous row's
+target is `level(t-1+h) - level(t-1)`, which ends `h-1` days after `t`. ADR-12
+words the baseline as "the actual direction of the most recent *realized*
+change". At `t` that is `level(t) - level(t-h)`. The two agree only at `h = 1`.
+ADR-32 observed that "consecutive targets share six of their seven daily
+increments, so persistence is a genuinely strong baseline". The increments are
+shared because the baseline had already seen six of the seven, so that strength
+was lookahead, not difficulty.
+
+**The decision.**
+
+- `build_target`: `y_h(t) = ciai_score(t + h days) - ciai_score(t)`, looked up
+  by date. If `t + h` is absent from the feature frame (a low-coverage date, a
+  row dropped for a missing feature, or past the end), the target is NaN and
+  the row is dropped, never filled. ADR-09 already says a low-coverage
+  composite value is unreliable, and an unreliable value is not a ground truth
+  to score against.
+- `compute_persistence_baseline(features_df, *, horizon_days)`: at `t`, predict
+  the sign of `ciai_score(t) - ciai_score(t - h days)`, which is the target dated
+  `t - h`. It is NaN under the same rule. It is built on the whole frame,
+  because `t - h` may fall in training.
+- `train_test_split_temporal` keeps the input frame's index instead of
+  resetting it, so the frame-built baseline aligns with `y_test` by label.
+  `compare_baselines` is unchanged and still scores all three on one joint row
+  set (ADR-38).
+
+**Considered and rejected:** taking the persistence baseline's `t - h` value
+from the full composite, including low-coverage dates. The model's lag features
+do read those dates, so this would give equal information and a larger joint
+`n`. It is rejected for symmetry. The baseline is "the target, `h` days ago",
+under exactly the target's own coverage rule, and a rule that differed between
+the two would need a justification of its own. This was decided before seeing
+which choice gives the larger `n`.
+
+**What this costs, stated in advance.** Requiring both `t` and `t + h` to be
+qualifying dates, plus `t - h` for the baseline, shrinks the scored `n` well
+below the 423/416 that ADR-35's coverage assessment counted. That assessment
+counted rows under the defective target. If the corrected `n` falls below
+`minimum_testable_n` (231), ADR-35 outcome 3 (UNDERPOWERED) applies exactly as
+written: `test_start_date` is not moved, `roi_qa_pass_rate_threshold` is not
+lowered, and the lag set is not shortened to buy rows. The first run's numbers
+are kept in the handoff and MODEL_CARD.md as a record, not erased.
+

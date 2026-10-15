@@ -259,6 +259,30 @@ def test_invalid_horizon_raises(horizon: object) -> None:
         build_target(frame, horizon_days=horizon)  # type: ignore[arg-type]
 
 
+def _holed_features() -> pd.DataFrame:
+    """Features whose dates have the real data's shape: low-coverage holes.
+
+    build_features drops 2020-01-05 and 2020-01-06 (low coverage) after the
+    lag warm-up drops 01-01 and 01-02, leaving 01-03, 01-04, 01-07 .. 01-10
+    with levels 4, 8, 64, 128, 256, 512 (ADR-09, ADR-41).
+    """
+    low = [False] * 10
+    low[4] = low[5] = True
+    return _features(_ciai([float(2**i) for i in range(10)], low_coverage=low))
+
+
+def test_target_horizon_is_calendar_days_not_rows() -> None:
+    # A positional shift(-2) would pair 01-03 with 01-07, four days ahead. The
+    # target is the change h *days* ahead (ADR-32), so 01-03 and 01-04, whose
+    # day t+2 is a dropped low-coverage date, have no realized target (ADR-41).
+    frame = _holed_features()
+    assert frame["date"].dt.day.tolist() == [3, 4, 7, 8, 9, 10]
+    target = build_target(frame, horizon_days=2)
+    assert target.isna().tolist() == [True, True, False, False, True, True]
+    assert target.iloc[2] == pytest.approx(256.0 - 64.0)
+    assert target.iloc[3] == pytest.approx(512.0 - 128.0)
+
+
 # --- train_test_split_temporal ----------------------------------------------
 
 
@@ -396,18 +420,45 @@ def test_an_empty_evaluation_raises_rather_than_reporting_zero() -> None:
 # --- baselines ---------------------------------------------------------------
 
 
-def test_persistence_is_exactly_a_one_step_shift() -> None:
-    y_true = pd.Series([0.1, -0.2, 0.3, -0.4])
-    baseline = compute_persistence_baseline(y_true)
-    assert baseline.isna().iloc[0]
-    assert baseline.iloc[1:].tolist() == [0.1, -0.2, 0.3]
+def test_persistence_is_the_change_realized_over_the_last_h_days() -> None:
+    # At t the most recent fully realized h-day change is level(t) - level(t-h),
+    # i.e. the target dated t-h. Dates whose t-h is absent have none (ADR-41).
+    frame = _holed_features()
+    baseline = compute_persistence_baseline(frame, horizon_days=2)
+    assert baseline.isna().tolist() == [True, True, True, True, False, False]
+    assert baseline.iloc[4] == pytest.approx(256.0 - 64.0)
+    assert baseline.iloc[5] == pytest.approx(512.0 - 128.0)
+
+
+def test_persistence_never_reads_a_level_after_its_own_date() -> None:
+    # The defect ADR-41 fixes: y_true.shift(1) for h=7 is level(t+6) - level(t-1),
+    # six days of future. Corrupting every level after a row must leave that
+    # row's persistence prediction unchanged.
+    frame = _features(_ciai([float(i % 5) for i in range(30)]))
+    baseline = compute_persistence_baseline(frame, horizon_days=7)
+    cut = 20
+    corrupted = frame.copy()
+    corrupted.loc[cut + 1 :, "ciai_score"] = 999.0
+    after = compute_persistence_baseline(corrupted, horizon_days=7)
+    pd.testing.assert_series_equal(baseline.iloc[: cut + 1], after.iloc[: cut + 1])
+
+
+def test_split_keeps_the_frame_index_so_frame_built_series_align_by_label() -> None:
+    # The persistence baseline is built on the whole frame (its t-h may fall in
+    # training), so the test rows must be addressable by the frame's labels.
+    frame = _trainable()
+    _, X_test, _, y_test = train_test_split_temporal(frame, "2020-03-01")
+    assert X_test.index.equals(y_test.index)
+    pd.testing.assert_series_equal(
+        frame.loc[y_test.index, "target"], y_test, check_names=False
+    )
 
 
 def test_all_three_baselines_are_scored_on_one_identical_row_set() -> None:
     # Persistence loses its leading row; scoring the model over a row
     # persistence cannot reach would flatter it by exactly that row.
     y_true = pd.Series([0.5, -0.5, 0.5, -0.5, 0.5])
-    persistence = compute_persistence_baseline(y_true)
+    persistence = y_true.shift(1)
     model = pd.Series([1.0, 1.0, 1.0, 1.0, 1.0])
     result = compare_baselines(y_true, model, persistence)
 
@@ -423,9 +474,7 @@ def test_all_three_baselines_are_scored_on_one_identical_row_set() -> None:
 
 def test_compare_baselines_returns_the_three_adr_12_keys_plus_its_own_n() -> None:
     y_true = pd.Series([0.5, -0.5, 0.5, -0.5])
-    result = compare_baselines(
-        y_true, pd.Series([1.0] * 4), compute_persistence_baseline(y_true)
-    )
+    result = compare_baselines(y_true, pd.Series([1.0] * 4), y_true.shift(1))
     assert set(result) == {
         "model_accuracy",
         "random_baseline_accuracy",
@@ -440,7 +489,7 @@ def test_the_returned_n_matches_the_rows_the_accuracies_were_scored_on() -> None
     # against a sample size that is not its own (ADR-38).
     y_true = pd.Series([0.5, -0.5, 0.5, -0.5, 0.5])
     model = pd.Series([1.0] * 5)
-    result = compare_baselines(y_true, model, compute_persistence_baseline(y_true))
+    result = compare_baselines(y_true, model, y_true.shift(1))
     assert result["n_scored"] == 4
     assert count_scored_rows(y_true, model) == 5
 
