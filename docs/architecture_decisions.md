@@ -48,6 +48,7 @@
 - [ADR-39: Orphaned scenes are swept at batch start, on manifest membership alone](#adr-39-orphaned-scenes-are-swept-at-batch-start-on-manifest-membership-alone)
 - [ADR-40: The batch loop lives in `src/`, and its sequence is pinned by call-order tests](#adr-40-the-batch-loop-lives-in-src-and-its-sequence-is-pinned-by-call-order-tests)
 - [ADR-41: The horizon is calendar days, and persistence reads only the realized past](#adr-41-the-horizon-is-calendar-days-and-persistence-reads-only-the-realized-past)
+- [ADR-42: ADR-35's one re-check pass — the current level enters the feature set](#adr-42-adr-35s-one-re-check-pass--the-current-level-enters-the-feature-set)
 
 ---
 
@@ -1089,4 +1090,40 @@ counted rows under the defective target. If the corrected `n` falls below
 written: `test_start_date` is not moved, `roi_qa_pass_rate_threshold` is not
 lowered, and the lag set is not shortened to buy rows. The first run's numbers
 are kept in the handoff and MODEL_CARD.md as a record, not erased.
+
+**ADR-42: ADR-35's one re-check pass — the current level enters the feature set**
+
+> **STATUS: ACCEPTED 2026-10-15.** Written before the re-check run. This is
+> ADR-35's single permitted re-check pass and it is now spent: whatever the
+> run below produces, Phase 3 stops there.
+
+After ADR-41's fix, Phase 3 printed FAIL for both horizons. t+7 scored 0.516
+(n = 155) and t+14 scored 0.543 (n = 129). Persistence scored 0.290 and 0.372.
+A persistence score that far *below* 0.5 means the realized change reverses,
+so CIAI is strongly mean-reverting at these horizons. The model cannot use
+that, because it never sees the level at `t`. Its most recent input is the
+rolling mean ending at `t-1`, and its most recent lag is `t-7`.
+`_NON_FEATURE_COLUMNS` excluded `ciai_score` with the note "ADR-32 predicts its
+*change*, not the level itself". That reason is about the target, not the
+inputs. No ADR decided that the observed level at `t` should be withheld, and
+it is known at `t`, so including it is not leakage.
+
+**The evidence comes from training data only.** On pre-2023 rows, corr(level
+at `t`, `y_h`) is −0.644 for h = 7 and −0.704 for h = 14. Persistence there
+scores 0.339 and 0.355. The mechanism exists before the test period. It is not
+something read off the test set, although the test-set persistence number is
+what prompted the check, and that is disclosed here.
+
+**The change, and nothing else:** `ciai_score` (the level at `t`) becomes a
+model input. `_NON_FEATURE_COLUMNS` becomes `("date", "target")`.
+`xgboost_params`, the lag and rolling windows, the target (ADR-32/41),
+`test_start_date`, and the 0.58 bar are untouched. The change is a single
+feature-set edit chosen on a mechanical argument, not a search, and the test
+set is scored once.
+
+**Known in advance:** this cannot produce a PASS. The scored `n` (155 and 129)
+is below `minimum_testable_n` = 231, and adding a column does not change which
+rows are scored. The best reachable outcome is UNDERPOWERED, meaning the
+accuracy clears 0.58 and both baselines are beaten but significance is
+unreachable at this `n` (ADR-35 outcome 3). A FAIL stays a FAIL.
 

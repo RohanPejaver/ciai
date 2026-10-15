@@ -314,12 +314,13 @@ def test_every_training_date_strictly_precedes_every_test_date() -> None:
     assert train_dates.max() < test_dates.min()
 
 
-def test_split_excludes_date_and_the_level_from_the_feature_matrix() -> None:
+def test_split_excludes_date_and_target_but_keeps_the_level_as_an_input() -> None:
     X_train, _, _, _ = train_test_split_temporal(_trainable(), "2020-03-01")
     assert "date" not in X_train.columns
     assert "target" not in X_train.columns
-    # The level is what the target is built from, not an input (ADR-32).
-    assert "ciai_score" not in X_train.columns
+    # The level at t is observed at t; the change target mean-reverts in it
+    # (ADR-42).
+    assert "ciai_score" in X_train.columns
 
 
 def test_rows_without_a_realized_future_never_reach_either_side() -> None:

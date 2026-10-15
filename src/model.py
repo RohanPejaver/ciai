@@ -73,12 +73,12 @@ is far below any bar ADR-12 would set. Above it the honest answer is "not
 testable", which the function raises rather than returns.
 """
 
-_NON_FEATURE_COLUMNS = ("date", "ciai_score", "target")
+_NON_FEATURE_COLUMNS = ("date", "target")
 """Columns that ride along in the feature frame but are never model inputs.
 
-``date`` drives the temporal split, ``ciai_score`` is the level the target is
-built from (ADR-32 predicts its *change*, not the level itself), and ``target``
-is the label. Naming them in one place keeps
+``date`` drives the temporal split and ``target`` is the label. ``ciai_score``
+— the level at ``t`` — *is* an input: it is observed at ``t``, and the change
+target is strongly mean-reverting in it (ADR-42). Naming them in one place keeps
 :func:`train_test_split_temporal`'s notion of "a feature" from drifting away
 from :func:`build_features`' output.
 """
