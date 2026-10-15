@@ -52,7 +52,14 @@ jobs:
         # Recompiles from pyproject and diffs. Catches a dependency added to
         # pyproject.toml without regenerating the lock, which is exactly how
         # declared and installed sets drifted apart before (ADR-22).
-        # Two things this depends on:
+        # Four things this depends on:
+        #  - exclude-newer in pyproject.toml's [tool.uv], which uv reads by
+        #    itself: it fixes the date the lock is resolved as of, so an
+        #    upstream release cannot fail this step when nobody touched
+        #    pyproject.toml (ADR-43);
+        #  - `python -m uv`, the uv the lock just installed (pinned exactly in
+        #    pyproject.toml), never a separately installed newest uv, because
+        #    uv versions can format the same resolution differently (ADR-43);
         #  - a fresh output path, because uv treats an existing output file as
         #    pin preferences and would otherwise compare the lock to itself;
         #  - --no-header on both sides, because uv writes the invoking command
@@ -60,8 +67,8 @@ jobs:
         #    otherwise differ on every run and make the gate useless.
         run: |
           set -euo pipefail
-          python -m pip install uv
-          uv pip compile pyproject.toml \
+          python -m uv --version
+          python -m uv pip compile pyproject.toml \
             --extra dev \
             --python-version "${PYTHON_VERSION}" \
             --universal \
@@ -70,8 +77,9 @@ jobs:
             --output-file /tmp/requirements.check
           if ! diff -u requirements.lock /tmp/requirements.check; then
             echo "::error::requirements.lock is out of sync with pyproject.toml."
-            echo "Regenerate it with:"
-            echo "  rm requirements.lock && uv pip compile pyproject.toml --extra dev --python-version ${PYTHON_VERSION} --universal --no-header --output-file requirements.lock"
+            echo "Regenerate it from a venv built from requirements.lock, so the pinned uv does the work:"
+            echo "  rm requirements.lock && python -m uv pip compile pyproject.toml --extra dev --python-version ${PYTHON_VERSION} --universal --no-header --output-file requirements.lock"
+            echo "Leave exclude-newer in pyproject.toml alone unless you mean to upgrade dependencies (ADR-43)."
             exit 1
           fi
 

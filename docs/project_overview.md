@@ -32,10 +32,10 @@ python3.12 -m venv .venv
 .venv/bin/pytest -q
 ```
 
-Adding or changing a dependency means editing `pyproject.toml` and regenerating the lock — CI fails if the two drift apart:
+Adding or changing a dependency means editing `pyproject.toml` and regenerating the lock, with the uv the lock installed into `.venv` — CI fails if the two drift apart. The lock is resolved as of the `exclude-newer` date in `pyproject.toml`; move that date only to upgrade dependencies ([ADR-43](architecture_decisions.md#adr-43-the-lockfile-gate-resolves-as-of-a-recorded-date-with-a-pinned-uv)):
 
 ```bash
-rm requirements.lock && uv pip compile pyproject.toml --extra dev \
+rm requirements.lock && .venv/bin/python -m uv pip compile pyproject.toml --extra dev \
   --python-version 3.12 --universal --no-header --output-file requirements.lock
 ```
 

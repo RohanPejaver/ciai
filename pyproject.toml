@@ -35,7 +35,15 @@ dependencies = [
 [project.optional-dependencies]
 # uv owns dependency resolution: it compiles requirements.lock from this file,
 # so pyproject.toml stays the single source of truth (ADR-22).
-dev = ["black", "mypy", "pytest", "uv"]
+# uv is pinned exactly because it is also the tool CI's lockfile gate runs, and
+# two uv versions can write the same resolution differently (ADR-43).
+dev = ["black", "mypy", "pytest", "uv==0.12.3"]
+
+[tool.uv]
+# The date requirements.lock is resolved as of. uv reads it on every
+# `uv pip compile`, so re-resolving reproduces the lock no matter what PyPI has
+# published since. Moving it forward is how dependencies get upgraded (ADR-43).
+exclude-newer = "2026-08-10T04:39:57Z"
 
 [tool.setuptools]
 # Stated explicitly rather than left to auto-discovery: the repo root holds
