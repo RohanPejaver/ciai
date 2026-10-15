@@ -338,6 +338,48 @@ def test_fetch_wraps_a_retrieval_failure(tmp_path: Path) -> None:
         fetch_era5_wind(ROI, "2019-01-01", "2019-01-02", client)
 
 
+# --- fetch_era5_wind chunking (ADR: CDS per-request cost limit) --------------
+
+
+def test_fetch_splits_a_multi_year_range_at_year_boundaries(tmp_path: Path) -> None:
+    # A single request spanning the full ~7.7-year acquisition window hit
+    # CDS's cost limit live, 2026-09-08 -- every prior run only ever covered
+    # the ~3-year pilot window, which happened to fit under it.
+    client = _StubCDS(writer=_write_era5)
+    fetch_era5_wind(ROI, "2019-06-15", "2021-03-10", client)
+    dates = [r["date"] for r in client.requests]
+    assert dates == [
+        "2019-06-15/2019-12-31",
+        "2020-01-01/2020-12-31",
+        "2021-01-01/2021-03-10",
+    ]
+
+
+def test_fetch_concatenates_every_chunk(tmp_path: Path) -> None:
+    # _write_era5 hands back fixed canned dates regardless of what was
+    # requested (it doesn't inspect the request), so this checks that every
+    # chunk's rows land in the concatenated output -- not their date values,
+    # which only the real CDS service determines.
+    client = _StubCDS(writer=lambda p: _write_era5(p, hours=10))
+    out = fetch_era5_wind(ROI, "2019-12-30", "2020-01-02", client)
+    assert len(client.requests) == 2
+    assert len(out) == 4  # 2 rows/chunk (10 hours / 5-per-day) x 2 chunks
+
+
+def test_fetch_within_one_year_makes_a_single_request(tmp_path: Path) -> None:
+    client = _StubCDS(writer=_write_era5)
+    fetch_era5_wind(ROI, "2019-01-01", "2019-12-31", client)
+    assert len(client.requests) == 1
+
+
+def test_fetch_reports_the_failing_chunk(tmp_path: Path) -> None:
+    # A failure partway through a multi-year fetch must still name the ROI,
+    # not swallow which chunk it was.
+    client = _StubCDS(fail=True)
+    with pytest.raises(WindCorrectionError, match="BTH"):
+        fetch_era5_wind(ROI, "2019-06-15", "2021-03-10", client)
+
+
 def test_fetch_rejects_an_inverted_date_range(tmp_path: Path) -> None:
     with pytest.raises(WindCorrectionError, match="must not precede"):
         fetch_era5_wind(ROI, "2019-12-31", "2019-01-01", _StubCDS())

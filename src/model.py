@@ -73,12 +73,12 @@ is far below any bar ADR-12 would set. Above it the honest answer is "not
 testable", which the function raises rather than returns.
 """
 
-_NON_FEATURE_COLUMNS = ("date", "ciai_score", "target")
+_NON_FEATURE_COLUMNS = ("date", "target")
 """Columns that ride along in the feature frame but are never model inputs.
 
-``date`` drives the temporal split, ``ciai_score`` is the level the target is
-built from (ADR-32 predicts its *change*, not the level itself), and ``target``
-is the label. Naming them in one place keeps
+``date`` drives the temporal split and ``target`` is the label. ``ciai_score``
+— the level at ``t`` — *is* an input: it is observed at ``t``, and the change
+target is strongly mean-reverting in it (ADR-42). Naming them in one place keeps
 :func:`train_test_split_temporal`'s notion of "a feature" from drifting away
 from :func:`build_features`' output.
 """
@@ -245,8 +245,15 @@ def build_features(
 def build_target(features_df: pd.DataFrame, *, horizon_days: int) -> pd.Series:
     """Build the ADR-32 target: the realized change in CIAI ``h`` days ahead.
 
-    ``y_h = ciai_score.shift(-h) - ciai_score``. Float-valued, so it is a
-    regression target even though the metric that judges it is directional.
+    ``y_h(t) = ciai_score(t + h days) - ciai_score(t)``. Float-valued, so it is
+    a regression target even though the metric that judges it is directional.
+
+    The horizon is in **calendar days**, looked up by date — never a
+    positional ``shift(-h)``. ``build_features`` drops low-coverage dates, so
+    its output is not contiguous, and a row shift on it would pair each date
+    with whatever kept row sat ``h`` positions later (a median of 17 days for
+    ``h = 7`` on the real data). A date whose ``t + h`` is not in the frame —
+    dropped as low coverage, or past the end — has no realized target (ADR-41).
 
     The alternative — predicting the CIAI *level* at ``t+h`` and differencing
     the predictions — was rejected in ADR-32: the level is autocorrelated and
@@ -255,28 +262,27 @@ def build_target(features_df: pd.DataFrame, *, horizon_days: int) -> pd.Series:
     how a model clears MSE and fails directional accuracy.
 
     Args:
-        features_df: Output of :func:`build_features`; only ``ciai_score`` is
-            read, and the result is aligned to this frame's index.
+        features_df: Output of :func:`build_features`; only ``date`` and
+            ``ciai_score`` are read, and the result is aligned to this frame's
+            index.
         horizon_days: One entry from ``forecast_horizon_days``. Required and
             keyword-only, no default (ADR-14).
 
     Returns:
-        A float64 Series named ``target``, with the trailing ``horizon_days``
-        rows NaN — those dates have no realized future yet. They are left NaN
-        for :func:`train_test_split_temporal` to drop, never filled.
+        A float64 Series named ``target``, NaN wherever ``t + h`` is absent
+        from the frame — including the trailing dates with no realized future
+        yet. Left NaN for :func:`train_test_split_temporal` to drop, never
+        filled.
 
     Raises:
-        ModelError: If ``ciai_score`` is absent.
+        ModelError: If ``date`` or ``ciai_score`` is absent.
         ValueError: If ``horizon_days`` is not a positive integer.
     """
-    _require_columns(features_df, ("ciai_score",), "features_df")
-    if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
-        raise ValueError(f"horizon_days must be an integer, got {horizon_days!r}")
-    if horizon_days <= 0:
-        raise ValueError(f"horizon_days must be positive, got {horizon_days!r}")
-
+    _require_columns(features_df, ("date", "ciai_score"), "features_df")
+    _require_positive_horizon(horizon_days)
     level = features_df["ciai_score"].astype("float64")
-    return (level.shift(-horizon_days) - level).rename("target")
+    future = _level_days_away(features_df, horizon_days)
+    return (future - level).rename("target")
 
 
 def train_test_split_temporal(
@@ -301,7 +307,9 @@ def train_test_split_temporal(
 
     Returns:
         ``(X_train, X_test, y_train, y_test)``. ``date`` and the other
-        non-feature columns are excluded from both ``X`` frames.
+        non-feature columns are excluded from both ``X`` frames. Each keeps
+        ``df``'s index, so a series built on ``df`` — the persistence baseline
+        — aligns with ``y_test`` by label (ADR-41).
 
     Raises:
         ModelError: If a required column is missing, or if either side of the
@@ -349,10 +357,10 @@ def train_test_split_temporal(
         span_hi,
     )
     return (
-        train[features].reset_index(drop=True),
-        test[features].reset_index(drop=True),
-        train["target"].reset_index(drop=True),
-        test["target"].reset_index(drop=True),
+        train[features],
+        test[features],
+        train["target"],
+        test["target"],
     )
 
 
@@ -438,29 +446,47 @@ def count_scored_rows(y_true: pd.Series, y_pred: pd.Series) -> int:
     return int(len(_align_for_scoring(y_true, y_pred)))
 
 
-def compute_persistence_baseline(y_true: pd.Series) -> pd.Series:
-    """Naive baseline: predict that the last realized change repeats.
+def compute_persistence_baseline(
+    features_df: pd.DataFrame, *, horizon_days: int
+) -> pd.Series:
+    """Naive baseline: predict that the last fully realized change repeats.
 
-    Returns ``y_true.shift(1)``, so the predicted direction at *t* is the sign
-    of the change realized at *t-1* — the standard persistence baseline in the
-    directional-accuracy literature, worded exactly this way in ADR-12.
+    At date *t* the most recent ``h``-day change that has actually been
+    observed is ``ciai_score(t) - ciai_score(t - h days)`` — the target dated
+    ``t - h``. Its sign is the persistence prediction, which is ADR-12's "most
+    recent realized change". The original ``y_true.shift(1)`` matched that only
+    for ``h = 1``: for ``h = 7`` it is ``level(t+6) - level(t-1)``, six days of
+    the future, which made the baseline unattainable rather than naive
+    (ADR-41).
+
+    Built on the whole feature frame, not the test slice, because ``t - h``
+    may fall in the training period; :func:`train_test_split_temporal` keeps
+    the frame's index, so the result aligns with ``y_test`` by label.
 
     ADR-12 rejected a "predict no change" baseline instead: "no change" has no
     sign, so scoring it against a strictly binary ground truth would need an
     arbitrary tie-breaking rule with no principled answer.
 
-    Because the target is already a change series (ADR-32), the result is the
-    same kind of object as a model prediction, which is what lets
-    :func:`compare_baselines` push all three through one metric function.
-
     Args:
-        y_true: Realized change series, in chronological order.
+        features_df: Output of :func:`build_features`; only ``date`` and
+            ``ciai_score`` are read, and the result is aligned to its index.
+        horizon_days: The horizon the baseline competes at. Required and
+            keyword-only, no default (ADR-14).
 
     Returns:
-        The one-step-lagged series. Its first row is NaN — the leading row has
-        no prior change — and is dropped at scoring time, never filled.
+        The realized ``h``-day change ending at each date. NaN where
+        ``t - h`` is absent from the frame — dropped at scoring time, never
+        filled.
+
+    Raises:
+        ModelError: If ``date`` or ``ciai_score`` is absent.
+        ValueError: If ``horizon_days`` is not a positive integer.
     """
-    return y_true.shift(1)
+    _require_columns(features_df, ("date", "ciai_score"), "features_df")
+    _require_positive_horizon(horizon_days)
+    level = features_df["ciai_score"].astype("float64")
+    past = _level_days_away(features_df, -horizon_days)
+    return (level - past).rename("persistence")
 
 
 def compare_baselines(
@@ -733,6 +759,27 @@ def _require_contiguous_daily_dates(dates: pd.Series) -> None:
         f"{missing[0]:%Y-%m-%d}. Lags are positional, so a hole would silently "
         "change what every lag means."
     )
+
+
+def _level_days_away(features_df: pd.DataFrame, days: int) -> pd.Series:
+    """``ciai_score`` at each row's date plus ``days``, looked up by date.
+
+    NaN where that date is absent from the frame. A lookup rather than a
+    positional shift, because the feature frame has low-coverage holes (ADR-41).
+    """
+    dates = pd.to_datetime(features_df["date"])
+    by_date = pd.Series(
+        features_df["ciai_score"].astype("float64").to_numpy(), index=dates
+    )
+    shifted = dates + pd.Timedelta(days=days)
+    return pd.Series(shifted.map(by_date).to_numpy(), index=features_df.index)
+
+
+def _require_positive_horizon(horizon_days: object) -> None:
+    if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
+        raise ValueError(f"horizon_days must be an integer, got {horizon_days!r}")
+    if horizon_days <= 0:
+        raise ValueError(f"horizon_days must be positive, got {horizon_days!r}")
 
 
 def _aggregate_anomaly_per_date(anomaly_df: pd.DataFrame) -> pd.DataFrame:

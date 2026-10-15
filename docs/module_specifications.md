@@ -588,12 +588,14 @@ def build_features(
 
 
 def build_target(features_df: pd.DataFrame, *, horizon_days: int) -> pd.Series:
-    """The ADR-32 target: ciai_score.shift(-horizon_days) - ciai_score, the
-    realized change in the composite horizon_days ahead. Float-valued and
-    regressed, even though the metric judging it is directional.
-    Trailing horizon_days rows are NaN — those dates have no realized
-    future — and are left for train_test_split_temporal to drop, never
-    filled. Rejected alternative: predicting the level at t+h and
+    """The ADR-32 target: ciai_score(t + horizon_days days) - ciai_score(t),
+    the realized change in the composite horizon_days CALENDAR days ahead,
+    looked up by date — never a positional shift, because features_df has
+    low-coverage holes (ADR-41). Float-valued and regressed, even though the
+    metric judging it is directional.
+    NaN wherever t + h is absent from the frame (a dropped low-coverage
+    date, or past the end); left for train_test_split_temporal to drop,
+    never filled. Rejected alternative: predicting the level at t+h and
     differencing predictions (ADR-32)."""
 
 def train_test_split_temporal(
@@ -607,9 +609,11 @@ def train_test_split_temporal(
     actual span. Never returns an empty test set and never adjusts
     test_start to make a split produce rows — on pilot data an empty test
     set is the expected, correct result.
-    date and ciai_score are excluded from X; ciai_score is what the target
-    is built from, not an input (ADR-32).
-    Returns X_train, X_test, y_train, y_test."""
+    date and target are excluded from X. ciai_score — the level at t — IS
+    an input: it is observed at t, and the change target mean-reverts in
+    it (ADR-42).
+    Returns X_train, X_test, y_train, y_test, each keeping df's index so a
+    series built on df (the persistence baseline) aligns by label (ADR-41)."""
 
 def train_xgboost(
     X_train: pd.DataFrame, y_train: pd.Series, params: Mapping[str, Any]
@@ -633,13 +637,18 @@ def evaluate_directional_accuracy(
     Raises if no rows remain, rather than returning 0.0, which would read
     as a catastrophic model rather than an empty evaluation."""
 
-def compute_persistence_baseline(y_true: pd.Series) -> pd.Series:
-    """Naive/persistence directional baseline: returns y_true.shift(1), so
-    the predicted direction at t is the sign of the change realized at
-    t-1. Because the target is already a change series (ADR-32), the
-    result is the same kind of object as a model prediction, which is what
-    lets compare_baselines push all three through one metric function.
-    Its leading row is NaN and is dropped at scoring time, never filled.
+def compute_persistence_baseline(
+    features_df: pd.DataFrame, *, horizon_days: int
+) -> pd.Series:
+    """Naive/persistence directional baseline: the most recent FULLY
+    REALIZED h-day change, ciai_score(t) - ciai_score(t - h days) — the
+    target dated t-h. Not y_true.shift(1), which for h > 1 reads h-1 days
+    of the future (ADR-41). Built on the whole frame, since t-h may fall
+    in training; aligned to features_df's index. NaN where t-h is absent,
+    dropped at scoring time, never filled. Because the target is already a
+    change series (ADR-32), the result is the same kind of object as a
+    model prediction, which is what lets compare_baselines push all three
+    through one metric function.
     See architecture_decisions.md ADR-12 for why this is preferred over a
     'predict no change' baseline (which has no principled tie-breaking
     rule for a binary directional metric)."""
