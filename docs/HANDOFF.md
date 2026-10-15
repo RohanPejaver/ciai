@@ -45,16 +45,21 @@ the same pattern as D1–D4 last session:
    holes, so "t+7" was a median of 17 calendar days.
 2. The persistence baseline `y_true.shift(1)` **read h−1 days of the future**.
 
-**The one next action is the user's:** review the four commits below,
-especially ADR-41, ADR-42 and its correction note, and decide on
-merge/tag. Nothing is blocked.
+**Merged to `main` on 2026-10-15.** RohanPejaver/ciai#2 (this work) merged as
+`8e9c2c6`, and RohanPejaver/ciai#3 (ADR-43, the deterministic lockfile gate)
+merged as `4479e08`. Both are merge commits, so every SHA cited here and in the
+ADRs still resolves on `main`. CI on `main` is green for the first time since
+at least 2026-08-22. The only remaining open item is P0-1 (§4).
 
 ---
 
 ## §2 — Current repository state
 
 ```text
-Branch:      phase-3-5-implementation, pushed to origin at the end of the session
+Branch:      main, at 4479e08 (PRs #2 and #3 merged; local main matches
+             origin/main, so the old main/origin/main split is gone)
+CI:          green on main, including ADR-43's lockfile gate, which now
+             resolves as of exclude-newer = "2026-10-15T05:54:46Z" with uv==0.13.1
 Test suite:  548 passed, 0 failed (pytest -q). 545 at session start; +4 new
              ADR-41 tests, -1 test of the old shift(1) contract
 Black:       clean (src, tests, scripts)
@@ -68,7 +73,13 @@ outputs/:    exists for the first time — gitignored, except MODEL_CARD.md,
 2. `fbad9d6` feat(model): ADR-35 re-check pass — the level at t becomes a model input (ADR-42)
 3. `ce4cab6` feat(phase3): run Phase 3 for real — both horizons PASS ADR-12, with disclosures
 4. `50d0adb` feat(phase4): run PMI validation for real — honest null on NBS (ADR-13)
-5. *(this file, MODEL_CARD.md, and notebook 05's execution: the final commit)*
+5. `7bbff12` docs(phase3-5): MODEL_CARD, notebook 05 execution, handoff rewrite
+6. `a33a681` build(deps): regenerate requirements.lock (CI's drift gate had
+   been failing on upstream releases; the regeneration was verified to change
+   no result)
+
+Then merged: `8e9c2c6` (PR #2), followed by `4479e08` (PR #3: ADR-43, with
+the date and uv pin reconciled to the lock above).
 
 ---
 
@@ -159,8 +170,11 @@ transformation now would be exactly the post-hoc iteration ADR-13 forbids.
 
 ## §4 — Open items
 
-- **Merge/tag**: `phase-3-5-implementation` → `main`, and the
-  `main`/`origin/main` reconciliation. The user's call, still undiscussed.
+- ~~**Merge**~~: done (PRs #2 and #3, above). Tagging a release is still
+  open, and it is the user's call.
+- **Upgrading dependencies** now means moving `exclude-newer` in
+  `pyproject.toml` forward and regenerating the lock (ADR-43). It is a
+  deliberate change, never a side effect.
 - **P0-1 Colab install check**: open, non-blocking.
 - **Dashboard label overlap** (COVID vs LNY 2020): cosmetic, in
   `viz.make_timeseries`, deliberately not touched.
