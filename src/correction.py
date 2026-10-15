@@ -80,16 +80,54 @@ def fetch_era5_wind(
         WindCorrectionError: If the request fails or the retrieved file lacks
             the documented wind variables.
     """
-    import xarray as xr  # Local: keeps module import cheap for callers that
-
-    # only need apply_wind_correction, which needs no netCDF stack.
-
     start, end = pd.Timestamp(date_start), pd.Timestamp(date_end)
     if end < start:
         raise WindCorrectionError(
             f"date_end ({date_end}) must not precede date_start ({date_start})"
         )
 
+    return pd.concat(
+        [
+            _fetch_era5_wind_chunk(roi, chunk_start, chunk_end, cds_client)
+            for chunk_start, chunk_end in _year_chunks(start, end)
+        ],
+        ignore_index=True,
+    )
+
+
+def _year_chunks(
+    start: pd.Timestamp, end: pd.Timestamp
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """Split ``[start, end]`` at calendar-year boundaries.
+
+    A single request spanning the full acquisition window (~7.7 years) hits
+    CDS's per-request cost limit ("Your request is too large") — observed
+    live, 2026-09-08, on the first run at full scale; every prior run of this
+    function had only ever covered the ~3-year pilot window, which happened
+    to fit. A single calendar year (365 requested days, 1.69 MB returned)
+    fetches cleanly, so the chunk boundary is a full year — generous headroom
+    under whatever the real limit is, and it lines up with ERA5's own
+    calendar-year archival structure rather than an arbitrary day count.
+    """
+    chunks = []
+    chunk_start = start
+    while chunk_start <= end:
+        year_end = pd.Timestamp(year=chunk_start.year, month=12, day=31)
+        chunk_end = min(year_end, end)
+        chunks.append((chunk_start, chunk_end))
+        chunk_start = chunk_end + pd.Timedelta(days=1)
+    return chunks
+
+
+def _fetch_era5_wind_chunk(
+    roi: dict, start: pd.Timestamp, end: pd.Timestamp, cds_client: Any
+) -> pd.DataFrame:
+    """Fetch and reduce one CDS-sized date range. See :func:`fetch_era5_wind`."""
+    import xarray as xr  # Local: keeps module import cheap for callers that
+
+    # only need apply_wind_correction, which needs no netCDF stack.
+
+    date_start, date_end = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
     request = {
         "product_type": "reanalysis",
         "variable": list(ERA5_VARIABLES),

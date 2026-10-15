@@ -47,6 +47,8 @@
 - [ADR-38: `build_features` — lag semantics audited and kept, rolling windows fixed, contiguity asserted](#adr-38-build_features--lag-semantics-audited-and-kept-rolling-windows-fixed-contiguity-asserted)
 - [ADR-39: Orphaned scenes are swept at batch start, on manifest membership alone](#adr-39-orphaned-scenes-are-swept-at-batch-start-on-manifest-membership-alone)
 - [ADR-40: The batch loop lives in `src/`, and its sequence is pinned by call-order tests](#adr-40-the-batch-loop-lives-in-src-and-its-sequence-is-pinned-by-call-order-tests)
+- [ADR-41: The horizon is calendar days, and persistence reads only the realized past](#adr-41-the-horizon-is-calendar-days-and-persistence-reads-only-the-realized-past)
+- [ADR-42: ADR-35's one re-check pass — the current level enters the feature set](#adr-42-adr-35s-one-re-check-pass--the-current-level-enters-the-feature-set)
 - [ADR-43: The lockfile gate resolves as of a recorded date, with a pinned uv](#adr-43-the-lockfile-gate-resolves-as-of-a-recorded-date-with-a-pinned-uv)
 
 ---
@@ -383,9 +385,9 @@ Two defects, one root cause: nothing defined the target variable. `train_xgboost
 
 **The decision: one definition, applied consistently.**
 
-- **Target for horizon `h`:** `y_h = ciai_score.shift(-h) - ciai_score`, the realized change in the composite `h` days ahead. Float-valued, regressed by `XGBRegressor`.
+- **Target for horizon `h`:** `y_h = ciai_score.shift(-h) - ciai_score`, the realized change in the composite `h` days ahead. Float-valued, regressed by `XGBRegressor`. *(ADR-41: `h` is calendar days, looked up by date; the positional shift was a defect on the non-contiguous feature frame.)*
 - **`evaluate_directional_accuracy(y_true, y_pred)`** compares `sign(y_true) == sign(y_pred)` **directly**. Both arguments are already change series; the function differences nothing itself.
-- **`compute_persistence_baseline(y_true)`** returns `y_true.shift(1)` — the most recent realized change, whose sign is the persistence prediction, exactly as ADR-12 words it. It is now the same kind of object as a model prediction, which is what lets `compare_baselines` push all three through one metric function.
+- **`compute_persistence_baseline(y_true)`** returns `y_true.shift(1)` — the most recent realized change, whose sign is the persistence prediction, exactly as ADR-12 words it. *(Superseded by ADR-41: for `h > 1` that series is not yet realized at `t`. The baseline is now `ciai_score(t) - ciai_score(t - h)`.)* It is now the same kind of object as a model prediction, which is what lets `compare_baselines` push all three through one metric function.
 - **Rows where `y_true` is exactly `0.0` leave the denominator.** A zero change has no direction, and scoring it either way needs an arbitrary tie-break with no principled answer — the same objection ADR-12 raised against a "predict no change" baseline. A `y_pred` of exactly `0.0` is *not* excluded; it scores as a miss, because the model was asked for a direction and declined to give one.
 - **Rows lost to `shift(-h)` at the end of the series are dropped, never filled**, as is the leading row lost to the persistence shift.
 - **`n` for the binomial test is the number of rows that actually scored**, after every drop above, computed at call time by `count_scored_rows`. It is smaller than the test set, and ADR-12 is explicit that it is never assumed.
@@ -647,6 +649,7 @@ until
 > **n = 231**
 
 scored rows — computed by `model.minimum_testable_n(0.58, 0.01)`, not asserted.
+*(Correction, ADR-42: the next sentence is wrong as worded. Below 231, a model **at the bar accuracy** cannot clear the gate. A model well above the bar can, e.g. 0.71 at n = 155 gives p ≈ 9e-8.)*
 Below that, the gate is unreachable *at any model quality*, including a perfect
 one. The figure is stated here so it is readable without running code, and
 computed there so it cannot drift from the config values it derives from.
@@ -1026,18 +1029,151 @@ closes over. With this ADR the loop reads end to end from one place.
 > be verified this session under the standing prohibition on downloading any
 > scene. Left as a known gap rather than shipped unverified; see the handoff.
 
+**ADR-41: The horizon is calendar days, and persistence reads only the realized past**
+
+> **STATUS: ACCEPTED 2026-10-15.** Written after Phase 3's first real run and
+> **before** the corrected run, so the definitions below were fixed without
+> sight of the numbers they produce. Implements ADR-12 and ADR-32 as they are
+> worded; it does not amend what either decided. It is a defect fix, not
+> ADR-35's re-check pass: it changes neither the feature set nor
+> `xgboost_params`.
+
+Phase 3's first run on real data (2026-10-15) printed FAIL for both horizons:
+t+7 accuracy 0.506 against persistence 0.608, t+14 0.572 against 0.635. Two
+defects sat under those numbers. Neither could show on the unit-test fixtures,
+which are contiguous and fully covered, and both showed immediately on real
+data, which is neither. This is the same pattern as D1–D4 in the handoff.
+
+**Defect 1 — the target horizon was counted in rows, not days.** `build_target`
+was `ciai_score.shift(-h) - ciai_score`, applied to `build_features`' output.
+That output drops low-coverage dates (791 of 2,799 survive), so a positional
+shift paired each date with whatever kept row sat `h` positions later. Measured
+on the real frame, the "t+7" target spanned a **median of 17 calendar days**
+(min 7, max 115) and was exactly 7 days on only 6.6% of rows. The "t+14" target
+had a median of 38 days and was exactly 14 days on 0.9% of rows. ADR-38 asserted
+contiguity inside `build_features` precisely so lags would be calendar shifts,
+but the target is built *after* the filtering that breaks contiguity.
+
+**Defect 2 — the persistence baseline read the future.** `compute_persistence_baseline`
+returned `y_true.shift(1)`. For an `h`-day change target, the previous row's
+target is `level(t-1+h) - level(t-1)`, which ends `h-1` days after `t`. ADR-12
+words the baseline as "the actual direction of the most recent *realized*
+change". At `t` that is `level(t) - level(t-h)`. The two agree only at `h = 1`.
+ADR-32 observed that "consecutive targets share six of their seven daily
+increments, so persistence is a genuinely strong baseline". The increments are
+shared because the baseline had already seen six of the seven, so that strength
+was lookahead, not difficulty.
+
+**The decision.**
+
+- `build_target`: `y_h(t) = ciai_score(t + h days) - ciai_score(t)`, looked up
+  by date. If `t + h` is absent from the feature frame (a low-coverage date, a
+  row dropped for a missing feature, or past the end), the target is NaN and
+  the row is dropped, never filled. ADR-09 already says a low-coverage
+  composite value is unreliable, and an unreliable value is not a ground truth
+  to score against.
+- `compute_persistence_baseline(features_df, *, horizon_days)`: at `t`, predict
+  the sign of `ciai_score(t) - ciai_score(t - h days)`, which is the target dated
+  `t - h`. It is NaN under the same rule. It is built on the whole frame,
+  because `t - h` may fall in training.
+- `train_test_split_temporal` keeps the input frame's index instead of
+  resetting it, so the frame-built baseline aligns with `y_test` by label.
+  `compare_baselines` is unchanged and still scores all three on one joint row
+  set (ADR-38).
+
+**Considered and rejected:** taking the persistence baseline's `t - h` value
+from the full composite, including low-coverage dates. The model's lag features
+do read those dates, so this would give equal information and a larger joint
+`n`. It is rejected for symmetry. The baseline is "the target, `h` days ago",
+under exactly the target's own coverage rule, and a rule that differed between
+the two would need a justification of its own. This was decided before seeing
+which choice gives the larger `n`.
+
+**What this costs, stated in advance.** Requiring both `t` and `t + h` to be
+qualifying dates, plus `t - h` for the baseline, shrinks the scored `n` well
+below the 423/416 that ADR-35's coverage assessment counted. That assessment
+counted rows under the defective target. If the corrected `n` falls below
+`minimum_testable_n` (231), ADR-35 outcome 3 (UNDERPOWERED) applies exactly as
+written: `test_start_date` is not moved, `roi_qa_pass_rate_threshold` is not
+lowered, and the lag set is not shortened to buy rows. The first run's numbers
+are kept in the handoff and MODEL_CARD.md as a record, not erased.
+
+**ADR-42: ADR-35's one re-check pass — the current level enters the feature set**
+
+> **STATUS: ACCEPTED 2026-10-15.** Written before the re-check run. This is
+> ADR-35's single permitted re-check pass and it is now spent: whatever the
+> run below produces, Phase 3 stops there.
+
+After ADR-41's fix, Phase 3 printed FAIL for both horizons. t+7 scored 0.516
+(n = 155) and t+14 scored 0.543 (n = 129). Persistence scored 0.290 and 0.372.
+A persistence score that far *below* 0.5 means the realized change reverses,
+so CIAI is strongly mean-reverting at these horizons. The model cannot use
+that, because it never sees the level at `t`. Its most recent input is the
+rolling mean ending at `t-1`, and its most recent lag is `t-7`.
+`_NON_FEATURE_COLUMNS` excluded `ciai_score` with the note "ADR-32 predicts its
+*change*, not the level itself". That reason is about the target, not the
+inputs. No ADR decided that the observed level at `t` should be withheld, and
+it is known at `t`, so including it is not leakage.
+
+**The evidence comes from training data only.** On pre-2023 rows, corr(level
+at `t`, `y_h`) is −0.644 for h = 7 and −0.704 for h = 14. Persistence there
+scores 0.339 and 0.355. The mechanism exists before the test period. It is not
+something read off the test set, although the test-set persistence number is
+what prompted the check, and that is disclosed here.
+
+**The change, and nothing else:** `ciai_score` (the level at `t`) becomes a
+model input. `_NON_FEATURE_COLUMNS` becomes `("date", "target")`.
+`xgboost_params`, the lag and rolling windows, the target (ADR-32/41),
+`test_start_date`, and the 0.58 bar are untouched. The change is a single
+feature-set edit chosen on a mechanical argument, not a search, and the test
+set is scored once.
+
+**Known in advance:** this cannot produce a PASS. The scored `n` (155 and 129)
+is below `minimum_testable_n` = 231, and adding a column does not change which
+rows are scored. The best reachable outcome is UNDERPOWERED, meaning the
+accuracy clears 0.58 and both baselines are beaten but significance is
+unreachable at this `n` (ADR-35 outcome 3). A FAIL stays a FAIL.
+
+> **Correction (2026-10-15, after the re-check run).** The "Known in advance"
+> paragraph above is wrong, and so is the sentence in ADR-35 it relied on.
+> `minimum_testable_n` is the smallest `n` at which a model scoring **exactly
+> the bar accuracy (0.58)** clears `p < 0.01`. A more accurate model clears it
+> on fewer rows. The re-check run scored **0.710 at n = 155 (p = 9.2e-8) for
+> t+7 and 0.713 at n = 129 (p = 7.0e-7) for t+14**, so both horizons are a
+> PASS under ADR-12's three conditions. Notebook 03 printed an UNDERPOWERED
+> note beside each PASS for the same reason. Its UNDERPOWERED test now also
+> requires that significance actually missed.
+>
+> **A disclosure that bears on how the PASS should be read** (computed by
+> `scripts/phase3_disclosures.py` on the exact scored rows, post hoc, and not
+> a gate):
+> the one-line rule "predict the sign of `-ciai_score(t)`", i.e. revert toward
+> the baseline, scores **0.729 (t+7) and 0.775 (t+14)**. That is at or above
+> the model, and the model agrees with that rule on 80% / 81% of rows. The
+> forecastable content at these horizons is that CIAI's deviations from its
+> seasonal baseline are transient. XGBoost does not add skill beyond that
+> rule. The gate stays as ADR-12 wrote it; this goes into MODEL_CARD.md
+> prominently rather than becoming a retroactive fourth baseline.
+>
+> Fitting the wind slopes on pre-2023 rows only, instead of the full span,
+> barely changes them (e.g. BTH −0.1345 → −0.1242) or the result (t+7 0.729,
+> t+14 0.713). The full-span wind fit's mild look-ahead is not what drives
+> the PASS.
+
 **ADR-43: The lockfile gate resolves as of a recorded date, with a pinned uv**
 ADR-22's drift gate re-resolved `pyproject.toml` against PyPI *as it is on the day CI runs* and diffed the result against `requirements.lock`. That asks the wrong question. The drift ADR-22 exists to catch is the declared set and the locked set disagreeing; what the gate actually tested was "has anything on PyPI changed since the lock was written", and the answer to that is almost always yes. CI failed on every run, `main` included, from at least 2026-08-22 until the lock was regenerated on 2026-10-15, with `pyproject.toml` untouched throughout: patch releases (xgboost 3.4.0→3.4.1, scipy 1.18.0→1.18.1, uv 0.12.3→0.13.1, ...) were enough. A gate that is red for reasons nobody can act on gets ignored, which is the original failure ADR-22 was correcting, coming back through the gate itself. Regenerating the lock only resets the clock until the next upstream release.
 
 **The decision: resolve as of a recorded date.** `pyproject.toml` carries `[tool.uv] exclude-newer = "<RFC 3339 timestamp>"`. uv reads that setting on every `uv pip compile` run from the project directory, so the regeneration command and the CI gate both pick it up with no flag to keep in sync. Nothing published after it is visible to the resolver, so re-resolving an unchanged `pyproject.toml` gives the same lock on any day. The first value is `2026-08-10T04:39:57Z`, the commit time of the lock on `main` (f3b0e2d), and it reproduces that lock byte-for-byte.
 
-**uv is pinned exactly, and the gate runs that copy.** `dev = [..., "uv==0.12.3"]`, and CI calls `python -m uv`: the uv the lock has just installed. Two uv versions can write the same resolution differently, so the uv that writes the lock and the uv that checks it have to match. The old step's `pip install uv` was in practice a no-op: uv was already installed from the lock, so pip reported "already satisfied" and the gate ran the locked uv. That only worked by accident. It depended on `uv` staying in the dev extra, and nothing stated it. The exact pin also keeps uv from moving when the date moves: under a range, every date bump could bring in a new uv, which is the version mismatch this pin exists to prevent. Upgrading uv now means editing that pin on purpose.
+**uv is pinned exactly, and the gate runs that copy.** `dev = [..., "uv==0.13.1"]`, and CI calls `python -m uv`: the uv the lock has just installed. Two uv versions can write the same resolution differently, so the uv that writes the lock and the uv that checks it have to match. The old step's `pip install uv` was in practice a no-op: uv was already installed from the lock, so pip reported "already satisfied" and the gate ran the locked uv. That only worked by accident. It depended on `uv` staying in the dev extra, and nothing stated it. The exact pin also keeps uv from moving when the date moves: under a range, every date bump could bring in a new uv, which is the version mismatch this pin exists to prevent. Upgrading uv now means editing that pin on purpose.
 
 **What moving the date means.** Moving the date forward *is* the upgrade. Adding or changing a dependency does not require moving it: the new requirement resolves as of the recorded date, and the rest of the lock stays where it is. Upgrading means setting the date to now and regenerating, which is what every regeneration did implicitly before. The upgrade is now a one-line `pyproject.toml` diff, separate from any dependency change and reviewable as such, rather than a side effect of whoever happened to regenerate last. If a new dependency was not yet published on the recorded date, resolution fails outright, and the fix is to move the date.
 
 **Rejected: checking that the lock *satisfies* `pyproject.toml` instead of re-resolving.** The cheapest form of this keeps the gate's command and seeds the output file with a copy of the lock, so that uv uses the existing pins as preferences. It also passes on both the 2026-08 and the 2026-10 locks against current PyPI. It was tested against the same edits as the chosen design and missed one that matters: **loosening a constraint.** Dropping `numpy<2.5` passes, because the locked numpy 2.4.6 still satisfies the looser specifier, yet a fresh regeneration from that `pyproject.toml` produces exactly the uninstallable numba 0.53.1 lock that ADR-22 documents. A gate that accepts a `pyproject.toml` which no longer reproduces its own lock has stopped guarding the single-source-of-truth property ADR-22 relies on. The resolve-as-of-a-date gate catches that edit. It also catches everything the satisfies-check does, so it costs nothing in detection. A hand-written specifier-matching script was rejected for a further reason: it would have to reimplement extras, markers and the universal-lock forks, which uv already does. Re-resolving is the only check that also notices a transitive dependency appearing or disappearing.
 
 **Verified before adoption,** on the `main` lock (uv 0.12.3) and on the 2026-10-15 lock (uv 0.13.1, date `2026-10-15T05:54:46Z`). Both reproduce byte-for-byte against PyPI as of 2026-10-15, two months and dozens of releases after the first was written. Against the `main` lock, the gate **fails** on: a runtime dependency added (`tabulate`), a dev dependency added (`ruff`), a dependency removed (`lunardate`), `numpy<2.5` removed, and the date moved without regenerating. It **passes** on a tightened specifier the lock already satisfies (`pandas>=3.0.5`), which is correct, because the lock is still exactly what that `pyproject.toml` resolves to.
+
+**Adopted on the 2026-10-15 lock.** PR #2 regenerated `requirements.lock` with uv 0.13.1 before this ADR merged, so the recorded settings are `exclude-newer = "2026-10-15T05:54:46Z"` and `uv==0.13.1`, the second of the two verified combinations above.
 
 **What this does not fix.** A date makes resolution stable against *new* releases, not against PyPI removing old ones. If a locked version is yanked or deleted, re-resolving will skip it and the gate will fail. That is rare, it is a real signal (the lock can no longer be installed as written), and the fix is to move the date. The setting also applies to any other `uv pip` command run from the repository root, so `uv pip install <pkg>` there will not see anything newer than the recorded date. That is consistent with the project's pinned environment, but it can surprise someone who expects the latest version.
 
